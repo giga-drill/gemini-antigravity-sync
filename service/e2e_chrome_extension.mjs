@@ -40,8 +40,8 @@ const SIDECAR_STATE_FILE = path.join(
   '.gemini/antigravity/sidecar_data/gemini-chat-sync/data/state.json',
 );
 const PROJECT_ID = (process.env.GEMINI_SYNC_PROJECT_ID || process.env.ANTIGRAVITY_PROJECT_ID || '').trim();
+const E2E_SELECT_PROJECT_NAME = (process.env.GEMINI_SYNC_E2E_PROJECT_NAME || '').trim();
 const EXPECTED_TITLE = 'E2E 真实浏览器扩展验证';
-const EXPECTED_MD_PATH = path.join(WATCH_DIR, `${EXPECTED_TITLE}.md`);
 
 const TURN1_TRUNCATED_H2 =
   '第一轮：这是一段超过两百字的用户长输入，用来复现并验证 Gemini 网页端隐藏 h2 截断和折叠按钮的问题，测试真实内容是否被完整抓下来…';
@@ -158,6 +158,9 @@ async function main() {
 
   let context = null;
   let createdConvId = null;
+  let expectedMdPath = path.join(WATCH_DIR, `${EXPECTED_TITLE}.md`);
+  let selectedProjectId = PROJECT_ID;
+  let selectedProjectSubdir = '';
   const errors = [];
 
   try {
@@ -253,6 +256,30 @@ async function main() {
     });
 
     await popupPage.waitForSelector('#btn-export-file:not([disabled])', { timeout: 10_000 });
+    await popupPage.waitForSelector('#select-antigravity-project', { timeout: 10_000 });
+
+    if (E2E_SELECT_PROJECT_NAME) {
+      await popupPage.waitForFunction(
+        (targetName) => {
+          const sel = document.getElementById('select-antigravity-project');
+          return sel && Array.from(sel.options).some((opt) => opt.textContent?.trim() === targetName);
+        },
+        E2E_SELECT_PROJECT_NAME,
+        { timeout: 5_000 },
+      );
+      const chosen = await popupPage.evaluate((targetName) => {
+        const sel = document.getElementById('select-antigravity-project');
+        const opt = Array.from(sel.options).find((o) => o.textContent?.trim() === targetName);
+        if (!opt) throw new Error(`Project option not found: ${targetName}`);
+        return { id: opt.value, name: opt.textContent.trim() };
+      }, E2E_SELECT_PROJECT_NAME);
+      await popupPage.selectOption('#select-antigravity-project', chosen.id);
+      selectedProjectId = chosen.id;
+      selectedProjectSubdir = chosen.name;
+      expectedMdPath = path.join(WATCH_DIR, selectedProjectSubdir, `${EXPECTED_TITLE}.md`);
+      console.log(`[E2E] Selected Antigravity project in popup: ${chosen.name} (${chosen.id})`);
+    }
+
     await sw.evaluate(async (winId) => {
       if (winId) await chrome.windows.update(winId, { focused: true });
     }, geminiWinId);
@@ -266,7 +293,7 @@ async function main() {
 
     let exportedFound = false;
     for (let i = 0; i < 60; i += 1) {
-      if (fs.existsSync(EXPECTED_MD_PATH) && fs.statSync(EXPECTED_MD_PATH).size > 0) {
+      if (fs.existsSync(expectedMdPath) && fs.statSync(expectedMdPath).size > 0) {
         exportedFound = true;
         break;
       }
@@ -281,17 +308,20 @@ async function main() {
       const statusText = await popupPage.evaluate(() => document.body.innerText);
       const downloads = await sw.evaluate(() => chrome.downloads.search({}));
       throw new Error(
-        `Exported file not found at ${EXPECTED_MD_PATH}. Downloads=${JSON.stringify(downloads)}. Popup text: ${statusText}`,
+        `Exported file not found at ${expectedMdPath}. Downloads=${JSON.stringify(downloads)}. Popup text: ${statusText}`,
       );
     }
 
-    const mdContent = fs.readFileSync(EXPECTED_MD_PATH, 'utf-8');
+    const mdContent = fs.readFileSync(expectedMdPath, 'utf-8');
     if (
       !mdContent.includes(`title: "${EXPECTED_TITLE}"`) ||
       !mdContent.includes(TURN1_SENTINEL) ||
       !mdContent.includes(TURN3_SENTINEL)
     ) {
       throw new Error(`Missing full multi-paragraph/collapsed user message content:\n${mdContent}`);
+    }
+    if (selectedProjectSubdir && !mdContent.includes(`antigravity_project_id: "${selectedProjectId}"`)) {
+      throw new Error(`Missing antigravity_project_id frontmatter in Markdown:\n${mdContent}`);
     }
     if (
       mdContent.includes('你说') ||
@@ -308,7 +338,7 @@ async function main() {
     if (!geminiPage.url().includes('/app/e2e-verify-001')) {
       throw new Error(`Gemini page unexpectedly navigated to: ${geminiPage.url()}`);
     }
-    console.log('[E2E] Real Chrome download verified:', EXPECTED_MD_PATH);
+    console.log('[E2E] Real Chrome download verified:', expectedMdPath);
 
     let syncedRecord = null;
     for (let i = 0; i < 32; i += 1) {
@@ -335,8 +365,8 @@ async function main() {
     console.log('[E2E] Live Sidecar created conversation:', createdConvId);
 
     const conv = await callConversationService('GetConversation', { conversationId: createdConvId });
-    if (PROJECT_ID && conv?.metadata?.projectId !== PROJECT_ID) {
-      throw new Error(`projectId mismatch: ${conv?.metadata?.projectId}`);
+    if (selectedProjectId && conv?.metadata?.projectId !== selectedProjectId) {
+      throw new Error(`projectId mismatch: got ${conv?.metadata?.projectId}, expected ${selectedProjectId}`);
     }
     if (conv?.annotations?.title !== EXPECTED_TITLE) {
       throw new Error(`title mismatch: ${conv?.annotations?.title}`);
@@ -361,12 +391,34 @@ async function main() {
         console.warn('[E2E] Cleanup DeleteConversation warning:', e.message);
       });
     }
-    if (fs.existsSync(EXPECTED_MD_PATH)) {
-      fs.rmSync(EXPECTED_MD_PATH, { force: true });
+    if (fs.existsSync(expectedMdPath)) {
+      fs.rmSync(expectedMdPath, { force: true });
     }
-    const backupPath = path.join(IMPORTS_DIR, `${EXPECTED_TITLE}.md`);
+    if (selectedProjectSubdir) {
+      const subWatchDir = path.join(WATCH_DIR, selectedProjectSubdir);
+      try {
+        if (fs.existsSync(subWatchDir) && fs.readdirSync(subWatchDir).length === 0) {
+          fs.rmdirSync(subWatchDir);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const backupPath = selectedProjectSubdir
+      ? path.join(IMPORTS_DIR, selectedProjectSubdir, `${EXPECTED_TITLE}.md`)
+      : path.join(IMPORTS_DIR, `${EXPECTED_TITLE}.md`);
     if (fs.existsSync(backupPath)) {
       fs.rmSync(backupPath, { force: true });
+    }
+    if (selectedProjectSubdir) {
+      const subImportsDir = path.join(IMPORTS_DIR, selectedProjectSubdir);
+      try {
+        if (fs.existsSync(subImportsDir) && fs.readdirSync(subImportsDir).length === 0) {
+          fs.rmdirSync(subImportsDir);
+        }
+      } catch {
+        // ignore
+      }
     }
     if (fs.existsSync(SIDECAR_STATE_FILE)) {
       try {

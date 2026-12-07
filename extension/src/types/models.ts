@@ -41,6 +41,8 @@ export interface UserSettings {
   defaultOutputMode: 'download' | 'clipboard';
   userLabelMode: 'you' | 'account-name';
   includeImages: boolean;      // 是否导出图片
+  antigravityProjectId?: string;
+  antigravityProjectName?: string;
 }
 
 export const USER_INPUT_IMAGE_EXPORT_ENABLED = typeof __ENABLE_USER_INPUT_IMAGE_EXPORT__ !== 'undefined'
@@ -74,6 +76,12 @@ export function normalizeUserSettings(settings?: UserSettingsLike | null): UserS
     defaultOutputMode: settings?.defaultOutputMode === 'clipboard' ? 'clipboard' : 'download',
     userLabelMode: settings?.userLabelMode === 'account-name' ? 'account-name' : 'you',
     includeImages: USER_INPUT_IMAGE_EXPORT_ENABLED && settings?.includeImages === true,
+    antigravityProjectId: typeof settings?.antigravityProjectId === 'string' && settings.antigravityProjectId.trim()
+      ? settings.antigravityProjectId.trim()
+      : undefined,
+    antigravityProjectName: typeof settings?.antigravityProjectName === 'string' && settings.antigravityProjectName.trim()
+      ? settings.antigravityProjectName.trim()
+      : undefined,
   };
 }
 

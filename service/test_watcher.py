@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -35,14 +36,18 @@ class WatcherTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.watch_dir = self.root / "watch"
         self.imports_dir = self.root / "imports"
+        self.projects_dir = self.root / "projects"
         self.state_file = self.root / "state.json"
         self.watch_dir.mkdir()
+        self.projects_dir.mkdir()
         self.config = watcher.WatcherConfig(
             watch_dir=self.watch_dir,
             imports_dir=self.imports_dir,
             project_id="proj-123",
             model="flash",
             state_file=self.state_file,
+            projects_dir=self.projects_dir,
+            http_port=0,
             poll_interval=0.1,
             stable_seconds=1.5,
             max_inline_chars=5000,
@@ -183,6 +188,98 @@ class WatcherTests(unittest.TestCase):
             prompt_text="历史内容",
         )
         self.assertNotIn("projectId", calls[0][1])
+
+    def test_project_discovery_routing_and_subfolder_watch(self) -> None:
+        (self.projects_dir / "p1.json").write_text(
+            json.dumps({
+                "id": "proj-alpha",
+                "name": "AlphaApp",
+                "projectResources": {"resources": [{"folderUri": "file:///tmp/alpha"}]},
+            }),
+            encoding="utf-8",
+        )
+        (self.projects_dir / "p2.json").write_text(
+            json.dumps({
+                "id": "proj-beta",
+                "name": "BetaTool",
+                "projectResources": {"resources": [{"gitFolder": {"folderUri": "file:///tmp/beta"}}]},
+            }),
+            encoding="utf-8",
+        )
+        (self.projects_dir / "sidecar.json").write_text(
+            json.dumps({"id": "proj-sc", "name": "internal/sidecar", "sidecar": {"sidecarId": "x"}}),
+            encoding="utf-8",
+        )
+        (self.projects_dir / "default-cli-project.json").write_text(
+            json.dumps({"id": "default-cli-project", "name": "CLI Project"}),
+            encoding="utf-8",
+        )
+
+        projects = watcher.list_antigravity_projects(self.projects_dir)
+        self.assertEqual([p["name"] for p in projects], ["AlphaApp", "BetaTool"])
+        self.assertEqual(projects[0]["folder"], "/tmp/alpha")
+        self.assertEqual(projects[1]["folder"], "/tmp/beta")
+
+        # 1) Explicit frontmatter ID takes priority
+        fm_id_md = '---\ntitle: "T1"\nantigravity_project_id: "proj-beta"\n---\nHello'
+        self.assertEqual(
+            watcher.resolve_target_project_id(fm_id_md, self.watch_dir / "AlphaApp" / "t1.md", self.config),
+            "proj-beta",
+        )
+        # 2) Subfolder name resolves to matching project ID
+        sub_dir = self.watch_dir / "AlphaApp"
+        sub_dir.mkdir()
+        sub_file = sub_dir / "chat.md"
+        sub_file.write_text(SAMPLE_EXPORTER_MD, encoding="utf-8")
+        self.assertEqual(
+            watcher.resolve_target_project_id(SAMPLE_EXPORTER_MD, sub_file, self.config),
+            "proj-alpha",
+        )
+        # 3) Root file falls back to config default
+        self.assertEqual(
+            watcher.resolve_target_project_id(SAMPLE_EXPORTER_MD, self.watch_dir / "root.md", self.config),
+            "proj-123",
+        )
+
+        # Subfolder scan imports and routes to proj-alpha + preserves subfolder in imports/
+        fake_now = [100.0]
+        mock_client = MagicMock(spec=watcher.ConversationServiceClient)
+        mock_client.create_and_ensure_title.return_value = {"id": "conv-sub", "annotations": {"title": '设计 "Gemini" 同步工具 & 计划'}}
+        sw = watcher.SyncWatcher(self.config, client_factory=lambda: mock_client, time_fn=lambda: fake_now[0])
+        self.assertEqual(sw.scan_once(), [])
+        fake_now[0] = 102.0
+        imported = sw.scan_once()
+        self.assertEqual(len(imported), 1)
+        self.assertEqual(imported[0]["projectId"], "proj-alpha")
+        self.assertEqual(mock_client.create_and_ensure_title.call_args.kwargs["project_id"], "proj-alpha")
+        self.assertTrue((self.imports_dir / "AlphaApp" / "chat.md").exists())
+
+    def test_projects_http_endpoint(self) -> None:
+        (self.projects_dir / "p1.json").write_text(
+            json.dumps({"id": "proj-alpha", "name": "AlphaApp", "projectResources": {}}),
+            encoding="utf-8",
+        )
+        http_cfg = watcher.WatcherConfig(
+            watch_dir=self.watch_dir,
+            imports_dir=self.imports_dir,
+            project_id="proj-alpha",
+            model="flash",
+            state_file=self.state_file,
+            projects_dir=self.projects_dir,
+            http_port=18991,
+        )
+        server = watcher.start_projects_http_server(http_cfg)
+        self.assertIsNotNone(server)
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18991/projects", timeout=3) as resp:
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["defaultProjectId"], "proj-alpha")
+                self.assertEqual(len(data["projects"]), 1)
+                self.assertEqual(data["projects"][0]["id"], "proj-alpha")
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

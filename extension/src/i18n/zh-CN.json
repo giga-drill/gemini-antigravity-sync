@@ -38,7 +38,11 @@
     "settings": "设置",
     "themeNotion": "Notion 风格",
     "themeAcademic": "学术论文风格",
-    "themeScript": "对话剧本风格"
+    "themeScript": "对话剧本风格",
+    "antigravityProject": "Antigravity 目标项目",
+    "antigravityProjectDefault": "默认项目（Sidecar 配置）",
+    "antigravityProjectOffline": "未检测到本地 Sidecar（将使用默认目录）",
+    "refreshProjects": "刷新项目列表"
   },
   "options": {
     "title": "对话管理面板",

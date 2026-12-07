@@ -12,18 +12,23 @@ import re
 import shutil
 import signal
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
 DEFAULT_WATCH_DIR = Path.home() / "Downloads" / "gemini-chats"
 DEFAULT_IMPORTS_DIR = Path(__file__).resolve().parent.parent / "imports"
+DEFAULT_PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
 DEFAULT_PROJECT_ID = ""
 DEFAULT_MODEL = "flash"
+DEFAULT_HTTP_PORT = 18765
 DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_STABLE_SECONDS = 1.5
 DEFAULT_MAX_INLINE_CHARS = 180_000
@@ -40,6 +45,8 @@ class WatcherConfig:
     project_id: str
     model: str
     state_file: Path
+    projects_dir: Path = DEFAULT_PROJECTS_DIR
+    http_port: int = DEFAULT_HTTP_PORT
     poll_interval: float = DEFAULT_POLL_INTERVAL
     stable_seconds: float = DEFAULT_STABLE_SECONDS
     max_inline_chars: int = DEFAULT_MAX_INLINE_CHARS
@@ -56,8 +63,10 @@ def default_state_file() -> Path:
 def load_config_from_env() -> WatcherConfig:
     watch_dir = Path(os.environ.get("GEMINI_SYNC_WATCH_DIR", str(DEFAULT_WATCH_DIR))).expanduser()
     imports_dir = Path(os.environ.get("GEMINI_SYNC_IMPORTS_DIR", str(DEFAULT_IMPORTS_DIR))).expanduser()
+    projects_dir = Path(os.environ.get("GEMINI_SYNC_PROJECTS_DIR", str(DEFAULT_PROJECTS_DIR))).expanduser()
     project_id = os.environ.get("GEMINI_SYNC_PROJECT_ID", DEFAULT_PROJECT_ID).strip() or DEFAULT_PROJECT_ID
     model = os.environ.get("GEMINI_SYNC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    http_port = int(os.environ.get("GEMINI_SYNC_HTTP_PORT", DEFAULT_HTTP_PORT))
     state_file_env = os.environ.get("GEMINI_SYNC_STATE_FILE", "").strip()
     state_file = Path(state_file_env).expanduser() if state_file_env else default_state_file()
     poll_interval = float(os.environ.get("GEMINI_SYNC_POLL_INTERVAL", DEFAULT_POLL_INTERVAL))
@@ -69,10 +78,53 @@ def load_config_from_env() -> WatcherConfig:
         project_id=project_id,
         model=model,
         state_file=state_file,
+        projects_dir=projects_dir,
+        http_port=http_port,
         poll_interval=poll_interval,
         stable_seconds=stable_seconds,
         max_inline_chars=max_inline_chars,
     )
+
+
+def _extract_project_folder(data: dict[str, Any]) -> str:
+    resources = (data.get("projectResources") or {}).get("resources") or []
+    for item in resources:
+        if not isinstance(item, dict):
+            continue
+        uri = item.get("folderUri") or (item.get("gitFolder") or {}).get("folderUri") or ""
+        if isinstance(uri, str) and uri.strip():
+            cleaned = uri.strip()
+            if cleaned.startswith("file://"):
+                return urllib.parse.unquote(cleaned[len("file://") :])
+            return cleaned
+    return ""
+
+
+def list_antigravity_projects(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> list[dict[str, str]]:
+    """Return user-facing Antigravity projects from ~/.gemini/config/projects/*.json."""
+    if not projects_dir.is_dir():
+        return []
+    projects: list[dict[str, str]] = []
+    for path in sorted(projects_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("sidecar"):
+            continue
+        pid = str(data.get("id", "")).strip()
+        name = str(data.get("name", "")).strip()
+        if not pid or not name or pid == "default-cli-project":
+            continue
+        projects.append({
+            "id": pid,
+            "name": name,
+            "folder": _extract_project_folder(data),
+        })
+    projects.sort(key=lambda item: item["name"].lower())
+    return projects
 
 
 def _clean_title(raw: str) -> str:
@@ -83,7 +135,7 @@ def _clean_title(raw: str) -> str:
     return collapsed
 
 
-def _parse_frontmatter_title(content: str) -> str:
+def _parse_frontmatter_field(content: str, field_name: str) -> str:
     normalized = content.replace("\r\n", "\n")
     if not normalized.startswith("---\n"):
         return ""
@@ -94,19 +146,57 @@ def _parse_frontmatter_title(content: str) -> str:
         else:
             return ""
     frontmatter = normalized[4:end_idx]
+    pattern = re.compile(rf"^\s*{re.escape(field_name)}\s*:\s*(.+?)\s*$")
     for line in frontmatter.splitlines():
-        match = re.match(r"^\s*title\s*:\s*(.+?)\s*$", line)
+        match = pattern.match(line)
         if not match:
             continue
         val = match.group(1).strip()
         if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
             inner = val[1:-1]
-            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
-            return _clean_title(inner)
+            return inner.replace('\\"', '"').replace("\\\\", "\\").strip()
         if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
-            return _clean_title(val[1:-1].replace("''", "'"))
-        return _clean_title(val)
+            return val[1:-1].replace("''", "'").strip()
+        return val
     return ""
+
+
+def _parse_frontmatter_title(content: str) -> str:
+    raw = _parse_frontmatter_field(content, "title")
+    return _clean_title(raw) if raw else ""
+
+
+def resolve_target_project_id(content: str, file_path: Path, config: WatcherConfig) -> str:
+    """Resolve target Antigravity projectId from frontmatter, subfolder name, or default config."""
+    explicit_id = _parse_frontmatter_field(content, "antigravity_project_id")
+    if explicit_id:
+        return explicit_id
+
+    candidate_names: list[str] = []
+    fm_name = _parse_frontmatter_field(content, "antigravity_project_name")
+    if fm_name:
+        candidate_names.append(fm_name)
+
+    try:
+        rel_parent = file_path.resolve().parent.relative_to(config.watch_dir.resolve())
+        if len(rel_parent.parts) == 1 and rel_parent.parts[0]:
+            candidate_names.append(rel_parent.parts[0])
+    except ValueError:
+        pass
+
+    if candidate_names:
+        projects = list_antigravity_projects(config.projects_dir)
+        for cand in candidate_names:
+            for proj in projects:
+                if proj["name"] == cand:
+                    return proj["id"]
+        for cand in candidate_names:
+            lower_cand = cand.lower()
+            for proj in projects:
+                if proj["name"].lower() == lower_cand:
+                    return proj["id"]
+
+    return config.project_id
 
 
 def _parse_h1_title(content: str) -> str:
@@ -178,13 +268,43 @@ def save_state(state_file: Path, state: dict[str, Any]) -> None:
     os.replace(tmp_path, state_file)
 
 
-def copy_to_workspace_imports(src_path: Path, imports_dir: Path, sha256_hex: str) -> Path:
-    imports_dir.mkdir(parents=True, exist_ok=True)
-    dest = imports_dir / src_path.name
+def iter_watch_markdown_files(watch_dir: Path) -> list[Path]:
+    """Return eligible Markdown files directly in watch_dir or 1 level inside project subfolders."""
+    if not watch_dir.is_dir():
+        return []
+    results: list[Path] = []
+    for entry in sorted(watch_dir.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if is_eligible_markdown_file(entry):
+            results.append(entry)
+        elif entry.is_dir():
+            for child in sorted(entry.iterdir()):
+                if is_eligible_markdown_file(child):
+                    results.append(child)
+    return results
+
+
+def copy_to_workspace_imports(
+    src_path: Path,
+    imports_dir: Path,
+    sha256_hex: str,
+    watch_dir: Path | None = None,
+) -> Path:
+    target_dir = imports_dir
+    if watch_dir is not None:
+        try:
+            rel_parent = src_path.resolve().parent.relative_to(watch_dir.resolve())
+            if len(rel_parent.parts) == 1 and rel_parent.parts[0]:
+                target_dir = imports_dir / rel_parent.parts[0]
+        except ValueError:
+            pass
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / src_path.name
     if dest.exists():
         if compute_sha256(dest) == sha256_hex:
             return dest
-        dest = imports_dir / f"{src_path.stem}_{sha256_hex[:8]}{src_path.suffix}"
+        dest = target_dir / f"{src_path.stem}_{sha256_hex[:8]}{src_path.suffix}"
     shutil.copy2(src_path, dest)
     return dest
 
@@ -345,6 +465,7 @@ def process_markdown_file(
         return None
 
     title = extract_title(content, file_path)
+    target_project_id = resolve_target_project_id(content, file_path, config)
     if dry_run:
         backup_path = config.imports_dir / file_path.name
         prompt_text = build_initial_prompt(
@@ -356,7 +477,7 @@ def process_markdown_file(
         )
         summary = {
             "dryRun": True,
-            "projectId": config.project_id,
+            "projectId": target_project_id,
             "model": config.model,
             "title": title,
             "sha256": sha256_hex,
@@ -371,7 +492,7 @@ def process_markdown_file(
     if client is None:
         client = ConversationServiceClient.from_env()
 
-    backup_path = copy_to_workspace_imports(file_path, config.imports_dir, sha256_hex)
+    backup_path = copy_to_workspace_imports(file_path, config.imports_dir, sha256_hex, config.watch_dir)
     prompt_text = build_initial_prompt(
         title=title,
         source_path=file_path,
@@ -380,7 +501,7 @@ def process_markdown_file(
         max_inline_chars=config.max_inline_chars,
     )
     conv = client.create_and_ensure_title(
-        project_id=config.project_id,
+        project_id=target_project_id,
         title=title,
         model=config.model,
         prompt_text=prompt_text,
@@ -389,6 +510,7 @@ def process_markdown_file(
     conv_id = conv.get("id", "")
     record = {
         "conversationId": conv_id,
+        "projectId": target_project_id,
         "title": title,
         "filename": file_path.name,
         "sourcePath": str(file_path),
@@ -397,7 +519,7 @@ def process_markdown_file(
     }
     processed[sha256_hex] = record
     save_state(config.state_file, state)
-    LOGGER.info("Imported '%s' -> conversationId=%s", title, conv_id)
+    LOGGER.info("Imported '%s' -> conversationId=%s projectId=%s", title, conv_id, target_project_id or "(none)")
     return record
 
 
@@ -425,9 +547,7 @@ class SyncWatcher:
         seen_paths: set[Path] = set()
         imported: list[dict[str, Any]] = []
 
-        for entry in sorted(self.config.watch_dir.iterdir()):
-            if not is_eligible_markdown_file(entry):
-                continue
+        for entry in iter_watch_markdown_files(self.config.watch_dir):
             try:
                 stat = entry.stat()
             except OSError:
@@ -471,6 +591,64 @@ class SyncWatcher:
         return imported
 
 
+class _ReuseAddrHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def start_projects_http_server(config: WatcherConfig) -> ThreadingHTTPServer | None:
+    """Start a loopback-only read-only HTTP server exposing Antigravity projects to the Chrome popup."""
+    if config.http_port <= 0:
+        return None
+
+    class ProjectsHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/projects":
+                self._send_json(
+                    200,
+                    {
+                        "defaultProjectId": config.project_id,
+                        "projects": list_antigravity_projects(config.projects_dir),
+                    },
+                )
+                return
+            if path == "/health":
+                self._send_json(200, {"ok": True})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            LOGGER.debug("HTTP %s", format % args)
+
+    try:
+        server = _ReuseAddrHTTPServer(("127.0.0.1", config.http_port), ProjectsHandler)
+    except OSError as exc:
+        LOGGER.warning("Could not bind local projects HTTP server on 127.0.0.1:%d (%s)", config.http_port, exc)
+        return None
+
+    thread = threading.Thread(target=server.serve_forever, name="projects-http", daemon=True)
+    thread.start()
+    LOGGER.info("Projects HTTP endpoint listening on http://127.0.0.1:%d/projects", server.server_address[1])
+    return server
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -489,10 +667,11 @@ def main(argv: list[str] | None = None) -> int:
     ls_present = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip())
     csrf_present = bool(os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip())
     LOGGER.info(
-        "Starting watcher: watch_dir=%s project_id=%s model=%s ls_env=%s csrf_env=%s",
+        "Starting watcher: watch_dir=%s project_id=%s model=%s http_port=%d ls_env=%s csrf_env=%s",
         config.watch_dir,
         config.project_id,
         config.model,
+        config.http_port,
         ls_present,
         csrf_present,
     )
@@ -505,9 +684,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     config.watch_dir.mkdir(parents=True, exist_ok=True)
-    existing_count = sum(1 for p in config.watch_dir.iterdir() if is_eligible_markdown_file(p))
+    existing_count = len(iter_watch_markdown_files(config.watch_dir))
     LOGGER.info("Initial watch_dir scan: %d eligible .md files present", existing_count)
 
+    http_server = start_projects_http_server(config)
     running = True
 
     def _stop(_signum: int, _frame: Any) -> None:
@@ -518,9 +698,14 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _stop)
 
     watcher = SyncWatcher(config)
-    while running:
-        watcher.scan_once()
-        time.sleep(config.poll_interval)
+    try:
+        while running:
+            watcher.scan_once()
+            time.sleep(config.poll_interval)
+    finally:
+        if http_server is not None:
+            http_server.shutdown()
+            http_server.server_close()
     return 0
 
 

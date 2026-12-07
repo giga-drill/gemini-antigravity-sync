@@ -12,16 +12,18 @@ Rules governing the local sync workflow from `gemini.google.com` exported conver
      - Fallback to base64 `data:` URL in MV3 Service Workers where `URL.createObjectURL` is unavailable.
      - `content.js` compiles as a self-contained classic IIFE for Chrome MV3 `content_scripts`, avoids `innerHTML` on Trusted-Types-protected pages, and uses `webextension-polyfill` uniformly.
 
-2. **Drop Directory & File Filtering**
-   - Chrome extension exports Markdown files into `~/Downloads/gemini-chats/` (or the configured `GEMINI_SYNC_WATCH_DIR`).
+2. **Drop Directory & Per-Project Routing**
+   - Chrome extension exports Markdown files into `~/Downloads/gemini-chats/` (or `~/Downloads/gemini-chats/<project-name>/` when a specific Antigravity project is selected in the popup, with `antigravity_project_id` / `antigravity_project_name` recorded in YAML frontmatter).
+   - Sidecar exposes a loopback-only read-only endpoint `GET http://127.0.0.1:18765/projects` (configurable via `GEMINI_SYNC_HTTP_PORT`, `0` to disable) listing user-facing Antigravity projects from `~/.gemini/config/projects/*.json` (excluding internal sidecar and `default-cli-project` entries).
    - Temporary/incomplete files (`.crdownload`, `.tmp`, `.part`, hidden dotfiles) and non-`.md` files are ignored.
 
 3. **Sidecar Trigger & Stability**
-   - Antigravity Sidecar `gemini-chat-sync` monitors the drop directory.
+   - Antigravity Sidecar `gemini-chat-sync` monitors `watch_dir` and 1-level project subdirectories (`watch_dir/*/*.md`).
    - A file is processed only when `size > 0` and `(size, mtime_ns)` remain unchanged for at least `GEMINI_SYNC_STABLE_SECONDS` (default `1.5s`).
 
 4. **Title Extraction & Target Conversation Creation**
    - Title is extracted from YAML frontmatter `title:`, falling back to the first H1 heading or sanitized filename stem, and trailing ` - Google Gemini` / ` - Gemini` suffixes are stripped.
+   - Target `projectId` is resolved in priority order: (1) frontmatter `antigravity_project_id`, (2) frontmatter `antigravity_project_name` or parent subfolder name matched against `~/.gemini/config/projects/*.json`, (3) Sidecar default `GEMINI_SYNC_PROJECT_ID` (omitted if unset).
    - Calls `product.v1.ConversationService/CreateConversation` with:
      - `projectId`: optional (`GEMINI_SYNC_PROJECT_ID`, omitted if unset).
      - `title`: extracted conversation title.

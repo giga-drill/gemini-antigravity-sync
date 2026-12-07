@@ -15,8 +15,8 @@ Antigravity ConversationService (CreateConversation + UpdateConversation)
    └─► New titled conversation in Antigravity with full transcript ready to continue
 ```
 
-1. **Chrome MV3 Extension (`extension/`)**: Built on top of [`iplaysoft/gemini_chat_exporter`](https://github.com/iplaysoft/gemini_chat_exporter) (MIT License) with Chrome MV3 compatibility fixes (self-contained classic IIFE content script, Trusted Types compatibility, Service Worker `data:` URL download fallback, and silent `.md` download into `~/Downloads/gemini-chats/`).
-2. **Antigravity Sidecar (`service/watcher.py`)**: Uses Python 3 standard library only. Watches `~/Downloads/gemini-chats/`, waits for download completion, deduplicates by SHA-256, backs up each transcript to `imports/`, strips trailing ` - Google Gemini` from titles, and creates a titled conversation in Antigravity via `ConversationService`.
+1. **Chrome MV3 Extension (`extension/`)**: Built on top of [`iplaysoft/gemini_chat_exporter`](https://github.com/iplaysoft/gemini_chat_exporter) (MIT License) with Chrome MV3 compatibility fixes (self-contained classic IIFE content script, Trusted Types compatibility, Service Worker `data:` URL download fallback, dynamic **Antigravity target project selector** in the popup, and silent `.md` download into `~/Downloads/gemini-chats/[<project>/]`).
+2. **Antigravity Sidecar (`service/watcher.py`)**: Uses Python 3 standard library only. Watches `~/Downloads/gemini-chats/` (and 1-level project subfolders), exposes `GET http://127.0.0.1:18765/projects` for the popup dropdown, waits for download completion, deduplicates by SHA-256, backs up each transcript to `imports/`, strips trailing ` - Google Gemini` from titles, and creates a titled conversation in the selected Antigravity project via `ConversationService`.
 
 ## Prerequisites
 
@@ -58,6 +58,7 @@ Edit `~/.gemini/config/sidecars/gemini-chat-sync/sidecar.json` (or re-run `scrip
 | `GEMINI_SYNC_WATCH_DIR` | `~/Downloads/gemini-chats` | Folder watched for exported `.md` files |
 | `GEMINI_SYNC_PROJECT_ID` | `""` | Optional target Antigravity project UUID |
 | `GEMINI_SYNC_MODEL` | `flash` | Model tier (`flash_lite`, `flash`, `pro`) or model ID |
+| `GEMINI_SYNC_HTTP_PORT` | `18765` | Localhost-only port serving `/projects` to the Chrome popup (`0` to disable) |
 | `GEMINI_SYNC_STABLE_SECONDS` | `1.5` | Seconds file size/mtime must remain stable before import |
 | `GEMINI_SYNC_MAX_INLINE_CHARS` | `180000` | Max transcript characters inlined into the initial prompt |
 

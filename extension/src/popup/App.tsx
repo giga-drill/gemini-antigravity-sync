@@ -11,7 +11,7 @@ import { DEFAULT_SETTINGS } from '@/types/models';
 import { GEMINI_ORIGIN } from '@/shared/constants';
 import OpenSourceFooter from '@/shared/components/OpenSourceFooter';
 import { getNextReviewPromptState, type ReviewPromptStorage } from './review-prompt';
-import ExportPanel from './components/ExportPanel';
+import ExportPanel, { type AntigravityProjectOption } from './components/ExportPanel';
 import StatusBar from './components/StatusBar';
 
 type PopupState = 'idle' | 'extracting' | 'exporting' | 'exportingAll' | 'sendingToNotebookLM' | 'success' | 'error';
@@ -56,6 +56,8 @@ const browserAPI = typeof extensionGlobal.browser !== 'undefined' ? extensionGlo
 const POPUP_LOG_PREFIX = '[GCE][popup]';
 const BACKGROUND_READY_CACHE_MS = 1000;
 const POPUP_SESSION_SELECTION_KEY = 'gce_popup_session_selection';
+const ANTIGRAVITY_PROJECT_STORAGE_KEY = 'gce_antigravity_project';
+const ANTIGRAVITY_PROJECTS_ENDPOINT = 'http://127.0.0.1:18765/projects';
 
 function getStorageArea(area: 'local' | 'session'): StorageAreaLike | undefined {
   return browserAPI?.storage?.[area];
@@ -328,6 +330,10 @@ export default function App() {
 
   const [theme, setTheme] = useState<'theme-notion' | 'theme-academic' | 'theme-script'>('theme-notion');
   const [exportScope, setExportScope] = useState<ExportScope>('current');
+  const [antigravityProjects, setAntigravityProjects] = useState<AntigravityProjectOption[]>([]);
+  const [defaultAntigravityProjectId, setDefaultAntigravityProjectId] = useState('');
+  const [selectedAntigravityProjectId, setSelectedAntigravityProjectId] = useState('');
+  const [projectsStatus, setProjectsStatus] = useState<'loading' | 'ready' | 'offline'>('loading');
   const activeExportTaskIdRef = useRef<string | null>(null);
   const toastHideTimerRef = useRef<number | null>(null);
   const toastCleanupTimerRef = useRef<number | null>(null);
@@ -673,6 +679,71 @@ export default function App() {
     };
   }, [theme]);
 
+  const fetchAntigravityProjects = async () => {
+    setProjectsStatus('loading');
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1500);
+    try {
+      const resp = await fetch(ANTIGRAVITY_PROJECTS_ENDPOINT, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = await resp.json() as {
+        defaultProjectId?: string;
+        projects?: AntigravityProjectOption[];
+      };
+      const list = Array.isArray(data.projects) ? data.projects : [];
+      setAntigravityProjects(list);
+      setDefaultAntigravityProjectId(typeof data.defaultProjectId === 'string' ? data.defaultProjectId : '');
+      setProjectsStatus('ready');
+    } catch {
+      setProjectsStatus('offline');
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  useEffect(() => {
+    void fetchAntigravityProjects();
+    void storageLocalGet<Record<string, unknown>>([ANTIGRAVITY_PROJECT_STORAGE_KEY]).then((stored) => {
+      const saved = stored[ANTIGRAVITY_PROJECT_STORAGE_KEY];
+      if (typeof saved === 'string') {
+        setSelectedAntigravityProjectId(saved);
+      } else if (saved && typeof saved === 'object' && typeof (saved as { id?: unknown }).id === 'string') {
+        setSelectedAntigravityProjectId((saved as { id: string }).id);
+      }
+    }).catch(() => {});
+  }, []);
+
+  const handleAntigravityProjectChange = (projectId: string) => {
+    setSelectedAntigravityProjectId(projectId);
+    const matched = antigravityProjects.find((p) => p.id === projectId);
+    void storageLocalSet({
+      [ANTIGRAVITY_PROJECT_STORAGE_KEY]: projectId
+        ? { id: projectId, name: matched?.name ?? '' }
+        : '',
+    }).catch(() => {});
+  };
+
+  const getEffectiveExportSettings = (): UserSettings => {
+    if (!selectedAntigravityProjectId) {
+      return {
+        ...settings,
+        antigravityProjectId: undefined,
+        antigravityProjectName: undefined,
+      };
+    }
+    const matched = antigravityProjects.find((p) => p.id === selectedAntigravityProjectId);
+    return {
+      ...settings,
+      antigravityProjectId: selectedAntigravityProjectId,
+      antigravityProjectName: matched?.name,
+    };
+  };
+
   // 监听任务进度
   useEffect(() => {
     const listener = (message: unknown) => {
@@ -820,11 +891,12 @@ export default function App() {
 
       // 步骤2: 发送给 Background 执行导出
       setState('exporting');
+      const effectiveSettings = getEffectiveExportSettings();
       const exportResult = await sendMessageToBackground<ExportSessionResponse>({
         action: 'EXPORT_SESSION',
         session: extractResult.data,
         format,
-        settings,
+        settings: effectiveSettings,
       });
 
       if (exportResult.success && exportResult.taskId) {
@@ -850,10 +922,11 @@ export default function App() {
     }
 
     try {
+      const effectiveSettings = getEffectiveExportSettings();
       const result = await sendMessageToBackground<SelectMessagesForExportResponse>({
         action: 'SELECT_MESSAGES_FOR_EXPORT',
         format,
-        settings,
+        settings: effectiveSettings,
         theme,
       });
 
@@ -895,10 +968,11 @@ export default function App() {
     }
 
     try {
+      const effectiveSettings = getEffectiveExportSettings();
       const result = await sendMessageToBackground<ExportAllResponse>({
         action: 'EXPORT_ALL',
         format,
-        settings,
+        settings: effectiveSettings,
         theme,
       });
 
@@ -1064,10 +1138,18 @@ export default function App() {
           outputMode={outputMode}
           theme={theme}
           disabled={isBusy}
+          antigravityProjects={antigravityProjects}
+          defaultAntigravityProjectId={defaultAntigravityProjectId}
+          selectedAntigravityProjectId={selectedAntigravityProjectId}
+          projectsStatus={projectsStatus}
           onFormatChange={handleFormatChange}
           onOutputModeChange={handleOutputModeChange}
           onThemeChange={(nextTheme) => {
             setTheme(nextTheme);
+          }}
+          onAntigravityProjectChange={handleAntigravityProjectChange}
+          onRefreshAntigravityProjects={() => {
+            void fetchAntigravityProjects();
           }}
         />
 

@@ -38,7 +38,11 @@
     "settings": "Settings",
     "themeNotion": "Notion",
     "themeAcademic": "Academic",
-    "themeScript": "Screenplay"
+    "themeScript": "Screenplay",
+    "antigravityProject": "Antigravity Project",
+    "antigravityProjectDefault": "Default (Sidecar config)",
+    "antigravityProjectOffline": "Sidecar offline (using default folder)",
+    "refreshProjects": "Refresh projects"
   },
   "options": {
     "title": "Chat Dashboard",

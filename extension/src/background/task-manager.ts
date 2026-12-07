@@ -47,7 +47,13 @@ async function runExportTask(
     task.progress = 70;
     broadcastProgress(task);
 
-    const filename = buildFilename(session.title, format, session.exportDate);
+    const baseFilename = buildFilename(session.title, format, session.exportDate);
+    const projectSubfolder = format === 'markdown' && settings.antigravityProjectName
+      ? settings.antigravityProjectName.replace(/[/\\?%*:|"<>]/g, '_').replace(/\s+/g, ' ').trim()
+      : '';
+    const filename = projectSubfolder
+      ? `gemini-chats/${projectSubfolder}/${baseFilename}`
+      : baseFilename;
     const storageImpl = createStorage();
     const success = await storageImpl.save(blob, filename);
 

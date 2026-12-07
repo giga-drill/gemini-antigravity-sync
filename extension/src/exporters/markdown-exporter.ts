@@ -20,6 +20,12 @@ export class MarkdownExporter implements IExporter {
     if (session.modelVersion) {
       parts.push(`model: "${this.escapeYaml(session.modelVersion)}"`);
     }
+    if (settings.antigravityProjectId) {
+      parts.push(`antigravity_project_id: "${this.escapeYaml(settings.antigravityProjectId)}"`);
+    }
+    if (settings.antigravityProjectName) {
+      parts.push(`antigravity_project_name: "${this.escapeYaml(settings.antigravityProjectName)}"`);
+    }
     parts.push('---');
     parts.push('');
 

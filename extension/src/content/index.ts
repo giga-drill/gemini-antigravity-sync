@@ -3,6 +3,7 @@
 
 import { parseMessages, parseTitle, parseChatId, parseChatList, getMessageNodes } from './dom-parser';
 import { fetchAuthorName, fetchModelVersion } from './metadata-fetcher';
+import { importAntigravityChatToGemini } from './gemini-importer';
 import { buildFilename } from '@/shared/constants';
 import { browser } from '@/shared/browser-api';
 import { buildStandardChatHtml } from '@/shared/standard-chat-html';
@@ -1719,6 +1720,11 @@ if (!gceGlobal.__GCE_CONTENT_LISTENER_READY__) {
             return Promise.resolve({ success: false, error: 'Missing chatId' });
           }
           return deleteChatFromWeb(chatId);
+        }
+        case 'IMPORT_ANTIGRAVITY_CHAT': {
+          return importAntigravityChatToGemini(
+            message as import('@/types/messages').ImportAntigravityChatRequest,
+          );
         }
         default:
           return;

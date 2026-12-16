@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -26,6 +27,7 @@ from typing import Any, Callable
 DEFAULT_WATCH_DIR = Path.home() / "Downloads" / "gemini-chats"
 DEFAULT_IMPORTS_DIR = Path(__file__).resolve().parent.parent / "imports"
 DEFAULT_PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
+DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 DEFAULT_PROJECT_ID = ""
 DEFAULT_MODEL = "flash"
 DEFAULT_HTTP_PORT = 18765
@@ -51,6 +53,7 @@ class WatcherConfig:
     stable_seconds: float = DEFAULT_STABLE_SECONDS
     max_inline_chars: int = DEFAULT_MAX_INLINE_CHARS
     failure_cooldown_seconds: float = DEFAULT_FAILURE_COOLDOWN_SECONDS
+    brain_dir: Path = DEFAULT_BRAIN_DIR
 
 
 def default_state_file() -> Path:
@@ -79,6 +82,7 @@ def load_config_from_env() -> WatcherConfig:
         model=model,
         state_file=state_file,
         projects_dir=projects_dir,
+        brain_dir=Path(os.environ.get("GEMINI_SYNC_BRAIN_DIR", DEFAULT_BRAIN_DIR)).expanduser(),
         http_port=http_port,
         poll_interval=poll_interval,
         stable_seconds=stable_seconds,
@@ -405,6 +409,18 @@ class ConversationServiceClient:
             time.sleep(attempt)
         raise last_error or RuntimeError(f"{method} failed")
 
+    def list_conversations(self, project_id: str = "", page_size: int = 50) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "pageSize": page_size, "includeArchived": False, "parentConversationId": "",
+        }
+        if project_id:
+            payload["projectId"] = project_id
+        return self._post("ListConversations", payload).get("conversations") or []
+
+    def get_conversation(self, conversation_id: str) -> dict[str, Any]:
+        response = self._post("GetConversation", {"conversationId": conversation_id}, max_attempts=1)
+        return response.get("conversation") or response
+
     def create_and_ensure_title(
         self,
         *,
@@ -591,12 +607,103 @@ class SyncWatcher:
         return imported
 
 
+CONVERSATION_ID = re.compile(r"[a-zA-Z0-9_-]{8,128}")
+
+
+def _transcript_path(brain_dir: Path, conversation_id: str) -> Path | None:
+    if not CONVERSATION_ID.fullmatch(conversation_id):
+        raise ValueError("Invalid conversation ID")
+    logs = brain_dir / conversation_id / ".system_generated" / "logs"
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        path = logs / name
+        if path.is_file() and path.stat().st_size and path.resolve().is_relative_to(brain_dir.resolve()):
+            return path
+    return None
+
+
+def _metadata_field(conversation: dict[str, Any], key: str) -> str:
+    return (conversation.get("metadata") or {}).get(key) or conversation.get(key) or ""
+
+
+def _conversation_info(conversation_id: str, metadata: dict[str, Any]) -> dict[str, str]:
+    title = ((metadata.get("annotations") or {}).get("title") or metadata.get("title") or "").strip()
+    if not title:
+        title = ((metadata.get("state") or {}).get("summary") or "").strip()[:80]
+    return {
+        "id": conversation_id,
+        "title": title or conversation_id,
+        "projectId": _metadata_field(metadata, "projectId"),
+        "createTime": _metadata_field(metadata, "createTime"),
+        "projectName": metadata.get("projectName") or "",
+    }
+
+
+def _clean_turn(record: dict[str, Any]) -> str:
+    content = record.get("content")
+    if not isinstance(content, str):
+        return ""
+    kind = record.get("source"), record.get("type")
+    text = content.strip()
+    if kind == ("MODEL", "PLANNER_RESPONSE"):
+        return f"## Antigravity\n\n{text}" if text else ""
+    if kind != ("USER_EXPLICIT", "USER_INPUT"):
+        return ""
+    text = re.sub(r"<(ADDITIONAL_METADATA|CONTEXT_SUMMARY)>.*?</\1>", "", text, flags=re.S).strip()
+    request = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", text, re.S)
+    if request:
+        text = request.group(1).strip()
+    if not text or re.fullmatch(r"/[\w-]+", text):
+        return ""
+    return f"## You\n\n{text}"
+
+
+def export_antigravity_conversation(
+    conversation_id: str, brain_dir: Path, metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    path = _transcript_path(brain_dir, conversation_id)
+    if path is None:
+        raise FileNotFoundError("Transcript not found")
+    turns = []
+    with path.open(encoding="utf-8", errors="replace") as transcript:
+        for line in transcript:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, dict) and (turn := _clean_turn(record)):
+                turns.append(turn)
+
+    info = _conversation_info(conversation_id, metadata or {})
+    title = info["title"]
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip(" .")
+    stem = stem.encode("utf-8")[:240].decode("utf-8", errors="ignore").rstrip(" .") or conversation_id
+    frontmatter = (
+        "---\n"
+        f"title: {json.dumps(title, ensure_ascii=False)}\n"
+        "source: antigravity\n"
+        f"conversation_id: {json.dumps(conversation_id)}\n"
+        f"project_name: {json.dumps(info['projectName'], ensure_ascii=False)}\n"
+        f"exported_at: {datetime.now(timezone.utc).isoformat()}\n"
+        "---"
+    )
+    return {
+        **info,
+        "filename": f"{stem}.md",
+        "turnCount": len(turns),
+        "markdown": "\n\n".join([frontmatter, *turns]) + "\n",
+        "handoverPrompt": (
+            f"以下是从 Antigravity 同步过来的历史对话记录（标题：「{title}」），完整内容见附件 Markdown 文件。"
+            "请你先阅读附件掌握上下文，简短总结当前进展并确认已接管上下文，不需要重复执行已经完成的操作，接下来我们继续往下聊。"
+        ),
+    }
+
+
 class _ReuseAddrHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
 def start_projects_http_server(config: WatcherConfig) -> ThreadingHTTPServer | None:
-    """Start a loopback-only read-only HTTP server exposing Antigravity projects to the Chrome popup."""
+    """Serve projects and conversation exports on loopback for the Chrome popup."""
     if config.http_port <= 0:
         return None
 
@@ -619,7 +726,8 @@ def start_projects_http_server(config: WatcherConfig) -> ThreadingHTTPServer | N
             self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urllib.parse.urlsplit(self.path).path
+            request = urllib.parse.urlsplit(self.path)
+            path = request.path
             if path == "/projects":
                 self._send_json(
                     200,
@@ -632,7 +740,78 @@ def start_projects_http_server(config: WatcherConfig) -> ThreadingHTTPServer | N
             if path == "/health":
                 self._send_json(200, {"ok": True})
                 return
-            self._send_json(404, {"error": "not found"})
+            export = re.fullmatch(r"/conversations/(.*)/export", path)
+            if path != "/conversations" and not export:
+                self._send_json(404, {"error": "not found"})
+                return
+
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "")
+            if host not in (f"127.0.0.1:{config.http_port}", f"localhost:{config.http_port}") or (
+                origin and not origin.startswith("chrome-extension://") and origin != f"http://{host}"
+            ):
+                self._send_json(403, {"error": "forbidden"})
+                return
+            if export:
+                self._export(urllib.parse.unquote(export[1]))
+            else:
+                self._list(urllib.parse.parse_qs(request.query))
+
+        def _list(self, query: dict[str, list[str]]) -> None:
+            try:
+                size = int(query.get("pageSize", ["50"])[0])
+                if size <= 0:
+                    raise ValueError
+            except ValueError:
+                self._send_json(400, {"error": "Invalid pageSize"})
+                return
+            try:
+                client = ConversationServiceClient.from_env()
+                conversations = client.list_conversations(query.get("projectId", [""])[0], size)
+            except (RuntimeError, OSError, ValueError, HTTPException):
+                self._send_json(502, {"error": "ConversationService unavailable"})
+                return
+
+            names = {p["id"]: p["name"] for p in list_antigravity_projects(config.projects_dir)}
+            items = []
+            for conversation in conversations:
+                cid = conversation.get("id") or ""
+                if not CONVERSATION_ID.fullmatch(cid):
+                    continue
+                info = _conversation_info(cid, conversation)
+                items.append({
+                    **info,
+                    "projectName": names.get(info["projectId"], info["projectName"]),
+                    "hasTranscript": _transcript_path(config.brain_dir, cid) is not None,
+                })
+            self._send_json(200, {"conversations": items})
+
+        def _export(self, cid: str) -> None:
+            try:
+                path = _transcript_path(config.brain_dir, cid)
+            except ValueError:
+                self._send_json(400, {"error": "Invalid conversation ID"})
+                return
+            if path is None:
+                self._send_json(404, {"error": "Transcript not found"})
+                return
+            try:
+                client = ConversationServiceClient.from_env()
+                client.timeout_seconds = 2.0
+                metadata = client.get_conversation(cid)
+            except (RuntimeError, OSError, ValueError, HTTPException):
+                metadata = {}
+            project_id = _metadata_field(metadata, "projectId")
+            if project_id:
+                names = {p["id"]: p["name"] for p in list_antigravity_projects(config.projects_dir)}
+                if project_id in names:
+                    metadata = {**metadata, "projectName": names[project_id]}
+            try:
+                result = export_antigravity_conversation(cid, config.brain_dir, metadata)
+            except FileNotFoundError:
+                self._send_json(404, {"error": "Transcript not found"})
+                return
+            self._send_json(200, result)
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             LOGGER.debug("HTTP %s", format % args)

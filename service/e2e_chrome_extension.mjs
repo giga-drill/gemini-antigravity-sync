@@ -116,6 +116,60 @@ const MOCK_GEMINI_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const MOCK_GEMINI_NEW_CHAT_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Google Gemini</title>
+</head>
+<body>
+  <main>
+    <div class="input-area-container">
+      <div id="attachment-bar"></div>
+      <input id="mock-file-input" type="file" style="display:none" />
+      <rich-textarea>
+        <div class="ql-editor" contenteditable="true" role="textbox" style="min-height:40px;min-width:200px"></div>
+      </rich-textarea>
+      <button class="send-button" type="button" aria-label="发送" disabled>Send</button>
+    </div>
+  </main>
+  <script nonce="e2etestnonce">
+    window.__IMPORT_RESULT__ = { files: [], text: '', sent: false };
+    var fileInput = document.getElementById('mock-file-input');
+    var attachBar = document.getElementById('attachment-bar');
+    var editor = document.querySelector('div.ql-editor');
+    var sendBtn = document.querySelector('button.send-button');
+
+    function updateSendState() {
+      var hasText = (editor.textContent || '').trim().length > 0;
+      sendBtn.disabled = !hasText;
+    }
+
+    fileInput.addEventListener('change', function () {
+      var files = Array.from(fileInput.files || []);
+      window.__IMPORT_RESULT__.files = files.map(function (f) { return { name: f.name, size: f.size, type: f.type }; });
+      if (files.length > 0) {
+        var chip = document.createElement('div');
+        chip.className = 'file-preview';
+        chip.textContent = files[0].name;
+        attachBar.appendChild(chip);
+      }
+      updateSendState();
+    });
+
+    editor.addEventListener('input', function () {
+      window.__IMPORT_RESULT__.text = (editor.textContent || '').trim();
+      updateSendState();
+    });
+
+    sendBtn.addEventListener('click', function () {
+      window.__IMPORT_RESULT__.text = (editor.textContent || '').trim();
+      window.__IMPORT_RESULT__.sent = true;
+    });
+  </script>
+</body>
+</html>`;
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -190,6 +244,8 @@ async function main() {
     });
 
     await context.route('https://gemini.google.com/**', async (route) => {
+      const reqUrl = new URL(route.request().url());
+      const isNewChat = reqUrl.pathname === '/app' || reqUrl.pathname === '/app/';
       await route.fulfill({
         status: 200,
         contentType: 'text/html; charset=utf-8',
@@ -197,7 +253,7 @@ async function main() {
           'content-security-policy':
             "require-trusted-types-for 'script'; script-src 'nonce-e2etestnonce' 'unsafe-inline' 'unsafe-eval' 'strict-dynamic' https: http:; object-src 'none'; base-uri 'self'",
         },
-        body: MOCK_GEMINI_HTML,
+        body: isNewChat ? MOCK_GEMINI_NEW_CHAT_HTML : MOCK_GEMINI_HTML,
       });
     });
 
@@ -375,11 +431,48 @@ async function main() {
       throw new Error(`tags mismatch: ${JSON.stringify(conv?.metadata?.tags)}`);
     }
 
+    // --- Phase 2: Bidirectional Antigravity -> Gemini Web sync ---
+    console.log('[E2E] Testing Antigravity -> Gemini Web sync in popup...');
+    await geminiPage.goto('https://gemini.google.com/app', { waitUntil: 'domcontentloaded' });
+    await sw.evaluate(async (winId) => {
+      if (winId) await chrome.windows.update(winId, { focused: true });
+    }, geminiWinId);
+
+    await popupPage.click('#tab-mode-import-from-agy');
+    await popupPage.waitForSelector('#agy-conversation-list button[data-conversation-id]', {
+      timeout: 10_000,
+    });
+    await popupPage.click('#btn-sync-to-gemini');
+
+    try {
+      await geminiPage.waitForFunction(
+        () => window.__IMPORT_RESULT__ && window.__IMPORT_RESULT__.sent === true,
+        null,
+        { timeout: 15_000 },
+      );
+    } catch (waitErr) {
+      const diag = await geminiPage.evaluate(() => ({
+        url: window.location.href,
+        res: window.__IMPORT_RESULT__,
+        toast: document.getElementById('gce-antigravity-import-toast')?.textContent || null,
+      })).catch((e) => ({ evalErr: String(e) }));
+      const popText = await popupPage.evaluate(() => document.body.innerText).catch(() => '');
+      throw new Error(`AGY -> Gemini wait failed: ${waitErr.message}\ndiag=${JSON.stringify(diag)}\npopup=${popText}\nerrors=${JSON.stringify(errors)}`);
+    }
+    const importResult = await geminiPage.evaluate(() => window.__IMPORT_RESULT__);
+    if (!Array.isArray(importResult.files) || importResult.files.length === 0 || !importResult.files[0].name.endsWith('.md')) {
+      throw new Error(`AGY -> Gemini failed to attach .md file: ${JSON.stringify(importResult)}`);
+    }
+    if (!importResult.text.includes('以下是从 Antigravity 同步过来的历史对话记录')) {
+      throw new Error(`AGY -> Gemini missing handover prompt: ${JSON.stringify(importResult)}`);
+    }
+    console.log('[E2E] AGY -> Gemini verified:', JSON.stringify(importResult.files[0]), 'sent=', importResult.sent);
+
     if (errors.length > 0) {
       throw new Error(`Browser/SW console errors observed:\n${errors.join('\n')}`);
     }
 
-    console.log('[E2E] PASS: Full Chrome MV3 extension -> Download -> Live Sidecar -> Antigravity ConversationService verified!');
+    console.log('[E2E] PASS: Bidirectional Chrome MV3 extension <-> Live Sidecar <-> Antigravity ConversationService verified!');
   } finally {
     if (context) {
       await context.close().catch(() => {});

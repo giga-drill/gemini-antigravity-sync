@@ -26,7 +26,9 @@ export type MessageAction =
   | 'SAVE_SETTINGS'
   | 'GET_EXPORT_TASKS'
   | 'TASK_PROGRESS'
-  | 'EXPORT_ALL_PROGRESS';
+  | 'EXPORT_ALL_PROGRESS'
+  | 'SYNC_TO_GEMINI'
+  | 'IMPORT_ANTIGRAVITY_CHAT';
 
 /** 请求消息基类 */
 interface BaseMessage {
@@ -118,6 +120,42 @@ export interface ExportSessionRequest extends BaseMessage {
 export interface ExportSessionResponse {
   success: boolean;
   taskId?: string;
+  error?: string;
+}
+
+/** Popup -> Background: 打开 Gemini 新对话并注入 Antigravity 会话 */
+export interface SyncToGeminiRequest extends BaseMessage {
+  action: 'SYNC_TO_GEMINI';
+  conversationId: string;
+  title: string;
+  filename: string;
+  markdown: string;
+  handoverPrompt: string;
+  autoSend?: boolean;
+}
+
+export interface SyncToGeminiResponse {
+  success: boolean;
+  tabId?: number;
+  attachedFile?: boolean;
+  sent?: boolean;
+  error?: string;
+}
+
+/** Background -> Content Script: 在 Gemini 网页端上传附件、填写提示词并发送 */
+export interface ImportAntigravityChatRequest extends BaseMessage {
+  action: 'IMPORT_ANTIGRAVITY_CHAT';
+  title: string;
+  filename: string;
+  markdown: string;
+  handoverPrompt: string;
+  autoSend?: boolean;
+}
+
+export interface ImportAntigravityChatResponse {
+  success: boolean;
+  attachedFile?: boolean;
+  sent?: boolean;
   error?: string;
 }
 

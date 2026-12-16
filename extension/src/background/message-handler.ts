@@ -2,7 +2,7 @@
 
 import { browser } from '@/shared/browser-api';
 import { resolvePreferredLanguage } from '@/shared/language';
-import type { ExportSessionRequest, ExportAllRequest, BatchExportRequest, SearchSessionsRequest, DeleteCachedSessionRequest, SaveSettingsRequest, ExtractCurrentChatResponse, ExtractGeminiChatHtmlResponse, SelectChatsForExportResponse, BatchDeleteSessionsRequest, ExportAllProgressMessage, FetchImageAsDataUrlRequest, FetchImageAsDataUrlResponse } from '@/types/messages';
+import type { ExportSessionRequest, ExportAllRequest, BatchExportRequest, SearchSessionsRequest, DeleteCachedSessionRequest, SaveSettingsRequest, ExtractCurrentChatResponse, ExtractGeminiChatHtmlResponse, SelectChatsForExportResponse, BatchDeleteSessionsRequest, ExportAllProgressMessage, FetchImageAsDataUrlRequest, FetchImageAsDataUrlResponse, SyncToGeminiRequest, SyncToGeminiResponse, ImportAntigravityChatResponse } from '@/types/messages';
 import type { ChatSession, ChatSessionSummary, ExportTask, UserSettings } from '@/types/models';
 import {
   upsertSession,
@@ -477,6 +477,10 @@ export async function handleMessage(
       return fetchImageAsDataUrlFromBackground(src, pageUrl);
     }
 
+    case 'SYNC_TO_GEMINI': {
+      return handleSyncToGemini(message as unknown as SyncToGeminiRequest);
+    }
+
     case 'exportPdf': {
       await openGhostExportTab(message);
       return { success: true };
@@ -697,6 +701,73 @@ export async function handleMessage(
 }
 
 /** 将消息转发给当前活跃标签页的 Content Script */
+async function handleSyncToGemini(req: SyncToGeminiRequest): Promise<SyncToGeminiResponse> {
+  try {
+    let tabId: number | undefined;
+    const activeTabs = await browser.tabs.query({ active: true, currentWindow: true });
+    const currentTab = activeTabs[0];
+    const isAlreadyNewGeminiChat = (() => {
+      if (!currentTab?.url) return false;
+      try {
+        const u = new URL(currentTab.url);
+        return (
+          u.protocol === 'https:' &&
+          u.hostname === GEMINI_HOST &&
+          (u.pathname === '/app' || u.pathname === '/app/')
+        );
+      } catch {
+        return false;
+      }
+    })();
+
+    if (isAlreadyNewGeminiChat && currentTab?.id) {
+      tabId = currentTab.id;
+    } else {
+      const createdTab = await browser.tabs.create({
+        url: `https://${GEMINI_HOST}/app`,
+        active: true,
+      });
+      if (!createdTab?.id) {
+        return { success: false, error: 'Failed to open Gemini tab' };
+      }
+      tabId = createdTab.id;
+      if (createdTab.status !== 'complete') {
+        await waitForTabLoad(tabId, 20_000).catch(() => undefined);
+      }
+      await sleep(600);
+    }
+
+    const resp = await sendMessageToContentWithRecovery(tabId, {
+      action: 'IMPORT_ANTIGRAVITY_CHAT',
+      title: req.title,
+      filename: req.filename,
+      markdown: req.markdown,
+      handoverPrompt: req.handoverPrompt,
+      autoSend: req.autoSend ?? true,
+    }) as ImportAntigravityChatResponse | undefined;
+
+    if (!resp?.success) {
+      return {
+        success: false,
+        tabId,
+        error: resp?.error || 'Failed to inject conversation into Gemini page',
+      };
+    }
+
+    return {
+      success: true,
+      tabId,
+      attachedFile: resp.attachedFile,
+      sent: resp.sent,
+    };
+  } catch (e) {
+    return {
+      success: false,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
 async function forwardToContentScript(message: Record<string, unknown>): Promise<unknown> {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   const tab = tabs[0];
@@ -927,19 +998,32 @@ export async function cacheSession(session: ChatSession): Promise<void> {
 /** 等待标签页加载完成 */
 function waitForTabLoad(tabId: number, timeoutMs = 15000): Promise<void> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       browser.tabs.onUpdated.removeListener(listener);
-      reject(new Error('Tab load timeout'));
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error('Tab load timeout'));
     }, timeoutMs);
 
     const listener = (updatedTabId: number, changeInfo: browser.Tabs.OnUpdatedChangeInfoType) => {
       if (updatedTabId === tabId && changeInfo.status === 'complete') {
-        clearTimeout(timer);
-        browser.tabs.onUpdated.removeListener(listener);
-        resolve();
+        finish();
       }
     };
     browser.tabs.onUpdated.addListener(listener);
+
+    void browser.tabs.get(tabId).then((tab) => {
+      if (tab?.status === 'complete') {
+        finish();
+      }
+    }).catch(() => undefined);
   });
 }
 

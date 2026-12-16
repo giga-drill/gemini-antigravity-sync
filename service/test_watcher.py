@@ -1,9 +1,12 @@
 import json
+import os
+import socket
 import tempfile
 import unittest
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import watcher
 
@@ -280,6 +283,185 @@ class WatcherTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class ConversationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.brain = self.root / "brain"
+        self.logs = self.brain / "chat_001" / ".system_generated" / "logs"
+        self.logs.mkdir(parents=True)
+        self.full = self.logs / "transcript_full.jsonl"
+        self.short = self.logs / "transcript.jsonl"
+
+    def test_brain_config(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(watcher.load_config_from_env().brain_dir, Path.home() / ".gemini/antigravity/brain")
+            os.environ["GEMINI_SYNC_BRAIN_DIR"] = "~/example-brain"
+            self.assertEqual(watcher.load_config_from_env().brain_dir, Path.home() / "example-brain")
+
+    def test_rpc_requests(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.side_effect = [
+            b'{"conversations":[{"id":"chat_001"}]}', b'{}', b'{"conversation":{"id":"chat_001"}}',
+        ]
+        send = MagicMock(return_value=response)
+        client = watcher.ConversationServiceClient("localhost", "", urlopen_fn=send)
+        self.assertEqual(client.list_conversations(), [{"id": "chat_001"}])
+        self.assertEqual(client.list_conversations("project", 7), [])
+        self.assertEqual(client.get_conversation("chat_001"), {"id": "chat_001"})
+        requests = [call.args[0] for call in send.call_args_list]
+        base = "http://localhost/product.v1.ConversationService/"
+        self.assertEqual([req.full_url for req in requests], [
+            base + "ListConversations", base + "ListConversations", base + "GetConversation",
+        ])
+        defaults = {"pageSize": 50, "includeArchived": False, "parentConversationId": ""}
+        self.assertEqual([json.loads(req.data) for req in requests], [
+            defaults, {**defaults, "pageSize": 7, "projectId": "project"}, {"conversationId": "chat_001"},
+        ])
+
+    def test_get_conversation_direct_and_wrapped(self):
+        conversation = {
+            "id": "chat_001",
+            "metadata": {"projectId": "project", "createTime": "2026-01-02T03:04:05Z"},
+            "annotations": {"title": "Title"},
+            "state": {"summary": "Summary"},
+        }
+        client = watcher.ConversationServiceClient("localhost", "")
+        for payload in (conversation, {"conversation": conversation}):
+            with self.subTest(payload=payload), patch.object(client, "_post", return_value=payload):
+                self.assertEqual(client.get_conversation("chat_001"), conversation)
+
+    def test_clean_markdown(self):
+        user = {"source": "USER_EXPLICIT", "type": "USER_INPUT"}
+        model = {"source": "MODEL", "type": "PLANNER_RESPONSE"}
+        records = [
+            {**user, "content": "hidden<USER_REQUEST>你好\nworld</USER_REQUEST>hidden"},
+            {**model, "content": " Hello ", "thinking": "hidden", "tool_calls": ["hidden"]},
+            {**user, "content": "<ADDITIONAL_METADATA>hidden\nhidden</ADDITIONAL_METADATA>Next"
+                                "<CONTEXT_SUMMARY>hidden</CONTEXT_SUMMARY>"},
+            {**user, "content": "<USER_REQUEST>/compact</USER_REQUEST>"},
+            {**user, "content": "<CONTEXT_SUMMARY>hidden</CONTEXT_SUMMARY>"},
+            {**user, "source": "SYSTEM", "content": "hidden"},
+            {**user, "type": "OTHER", "content": "hidden"},
+            {**model, "type": "TOOL_RESULT", "content": "hidden"},
+            {**model, "source": "SYSTEM", "content": "hidden"},
+            {**model, "thinking": "hidden", "content": " "},
+            {**model, "content": ["hidden"]},
+            None,
+        ]
+        self.full.write_text("incomplete\n" + "\n".join(map(json.dumps, records)), encoding="utf-8")
+        self.short.write_text(json.dumps({**user, "content": "hidden"}))
+        title = '计划: "A/B"'
+        result = watcher.export_antigravity_conversation("chat_001", self.brain, {
+            "title": title, "projectId": "project", "projectName": "Example",
+        })
+        self.assertEqual(result["turnCount"], 3)
+        self.assertEqual(result["filename"], "计划_ _A_B_.md")
+        header, body = result["markdown"].split("\n---\n")
+        self.assertTrue(header.startswith("---\ntitle: " + json.dumps(title, ensure_ascii=False)))
+        self.assertIn('\nsource: antigravity\nconversation_id: "chat_001"\nproject_name: "Example"\nexported_at: ', header)
+        self.assertEqual(body, "\n## You\n\n你好\nworld\n\n## Antigravity\n\nHello\n\n## You\n\nNext\n")
+        self.assertEqual(result["handoverPrompt"], (
+            f"以下是从 Antigravity 同步过来的历史对话记录（标题：「{title}」），完整内容见附件 Markdown 文件。"
+            "请你先阅读附件掌握上下文，简短总结当前进展并确认已接管上下文，不需要重复执行已经完成的操作，接下来我们继续往下聊。"
+        ))
+
+    def test_id_and_file_boundaries(self):
+        for cid in ("", "a" * 7, "a" * 129, "../chat_001", "chat_001\n", "chat.001"):
+            with self.subTest(cid=cid), self.assertRaises(ValueError):
+                watcher.export_antigravity_conversation(cid, self.brain)
+        self.full.touch()
+        self.short.touch()
+        for cid in ("chat_001", "a" * 128):
+            with self.assertRaises(FileNotFoundError):
+                watcher.export_antigravity_conversation(cid, self.brain)
+
+    @patch.object(watcher.ConversationServiceClient, "from_env")
+    def test_loopback_conversations(self, from_env):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        config = replace(watcher.load_config_from_env(), http_port=port, brain_dir=self.brain, projects_dir=self.root)
+        (self.root / "project.json").write_text(json.dumps({"id": "project", "name": "Example"}))
+        server = watcher.start_projects_http_server(config)
+        self.assertIsNotNone(server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def get(path, status=200, origin=None):
+            request = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+            if origin:
+                request.add_header("Origin", origin)
+            try:
+                response = urllib.request.urlopen(request, timeout=3)
+            except urllib.error.HTTPError as error:
+                response = error
+            with response:
+                self.assertEqual(response.status, status, path)
+                return json.load(response)
+
+        client = from_env.return_value
+        first = {"id": "chat_001", "annotations": {"title": "Title"}, "state": {"summary": "other"},
+                 "metadata": {"projectId": "project", "createTime": "2026-01-02T03:04:05Z"}}
+        client.list_conversations.return_value = [
+            first,
+            {"id": "chat_002", "state": {"summary": "长" * 81}, "projectId": "project", "createTime": "legacy"},
+            {"id": "chat_003"},
+            {"id": "../invalid"},
+        ]
+        self.full.touch()
+        self.short.write_text(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Ready"}))
+        self.assertEqual(get("/health"), {"ok": True})
+        get("/conversations", 403, "https://example.org")
+        for size in ("0", "-1", "bad"):
+            get("/conversations?pageSize=" + size, 400)
+        client.list_conversations.assert_not_called()
+        items = get("/conversations?projectId=a%20b&pageSize=3", origin="chrome-extension://example")["conversations"]
+        client.list_conversations.assert_called_once_with("a b", 3)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[0], {"id": "chat_001", "title": "Title", "projectId": "project",
+                                    "projectName": "Example", "createTime": "2026-01-02T03:04:05Z", "hasTranscript": True})
+        self.assertEqual(items[1]["title"], "长" * 80)
+        self.assertEqual(items[1]["projectId"], "project")
+        self.assertEqual(items[1]["projectName"], "Example")
+        self.assertEqual(items[1]["createTime"], "legacy")
+        self.assertFalse(items[1]["hasTranscript"])
+        self.assertEqual(items[2]["title"], "chat_003")
+        for cid in ("short", "%2E%2E%2Fchat_001", "../chat_001"):
+            get(f"/conversations/{cid}/export", 400)
+        client.get_conversation.assert_not_called()
+        client.get_conversation.return_value = {**first, "projectId": "stale", "createTime": "stale"}
+        result = get("/conversations/chat_001/export")
+        client.get_conversation.assert_called_once_with("chat_001")
+        self.assertEqual(set(result), {"id", "title", "projectId", "projectName", "filename", "turnCount",
+                                       "markdown", "handoverPrompt", "createTime"})
+        for field in ("title", "projectId", "projectName", "createTime"):
+            self.assertEqual(result[field], items[0][field])
+        self.assertIn('project_name: "Example"', result["markdown"])
+        self.assertEqual(result["filename"], "Title.md")
+        self.assertIn("## Antigravity\n\nReady", result["markdown"])
+        client.get_conversation.return_value = {"id": "chat_001", "projectId": "project", "createTime": "legacy"}
+        legacy = get("/conversations/chat_001/export")
+        self.assertEqual(legacy["projectName"], "Example")
+        self.assertEqual(legacy["createTime"], "legacy")
+        client.list_conversations.side_effect = RuntimeError("offline")
+        get("/conversations", 502)
+        client.list_conversations.assert_called_with("", 50)
+        client.get_conversation.side_effect = RuntimeError("offline")
+        self.full.write_text(self.short.read_text())
+        self.short.unlink()
+        self.assertEqual(get("/conversations/chat_001/export")["title"], "chat_001")
+        self.full.write_text("")
+        from_env.reset_mock()
+        get("/conversations/chat_001/export", 404)
+        from_env.assert_not_called()
+        self.short.write_text(json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Hi"}))
+        from_env.side_effect = RuntimeError("missing environment")
+        self.assertIn("## You\n\nHi", get("/conversations/chat_001/export")["markdown"])
+        get("/conversations", 502)
 
 
 if __name__ == "__main__":

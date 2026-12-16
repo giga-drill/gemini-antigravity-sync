@@ -6,15 +6,17 @@ import i18n from '@/i18n';
 import { sendMessageToBackground } from '@/shared/browser-api';
 import { browser as extensionBrowser } from '@/shared/browser-api';
 import type { UserSettings, ExportTask, ChatSession } from '@/types/models';
-import type { ExtractCurrentChatResponse, ExportSessionResponse, ExportAllResponse, SelectMessagesForExportResponse, ExportAllProgressPhase } from '@/types/messages';
+import type { ExtractCurrentChatResponse, ExportSessionResponse, ExportAllResponse, SelectMessagesForExportResponse, ExportAllProgressPhase, SyncToGeminiResponse } from '@/types/messages';
 import { DEFAULT_SETTINGS } from '@/types/models';
 import { GEMINI_ORIGIN } from '@/shared/constants';
 import OpenSourceFooter from '@/shared/components/OpenSourceFooter';
 import { getNextReviewPromptState, type ReviewPromptStorage } from './review-prompt';
 import ExportPanel, { type AntigravityProjectOption } from './components/ExportPanel';
+import ImportFromAntigravityPanel, { type AntigravityConversationOption } from './components/ImportFromAntigravityPanel';
 import StatusBar from './components/StatusBar';
 
 type PopupState = 'idle' | 'extracting' | 'exporting' | 'exportingAll' | 'sendingToNotebookLM' | 'success' | 'error';
+type PopupMode = 'exportToAgy' | 'importFromAgy';
 type ExportScope = 'current' | 'selected' | 'all';
 type ToastState = 'hidden' | 'visible' | 'hiding';
 type ExportAllProgressState = {
@@ -57,7 +59,8 @@ const POPUP_LOG_PREFIX = '[GCE][popup]';
 const BACKGROUND_READY_CACHE_MS = 1000;
 const POPUP_SESSION_SELECTION_KEY = 'gce_popup_session_selection';
 const ANTIGRAVITY_PROJECT_STORAGE_KEY = 'gce_antigravity_project';
-const ANTIGRAVITY_PROJECTS_ENDPOINT = 'http://127.0.0.1:18765/projects';
+const ANTIGRAVITY_SIDECAR_ORIGIN = 'http://127.0.0.1:18765';
+const ANTIGRAVITY_PROJECTS_ENDPOINT = `${ANTIGRAVITY_SIDECAR_ORIGIN}/projects`;
 
 function getStorageArea(area: 'local' | 'session'): StorageAreaLike | undefined {
   return browserAPI?.storage?.[area];
@@ -334,6 +337,15 @@ export default function App() {
   const [defaultAntigravityProjectId, setDefaultAntigravityProjectId] = useState('');
   const [selectedAntigravityProjectId, setSelectedAntigravityProjectId] = useState('');
   const [projectsStatus, setProjectsStatus] = useState<'loading' | 'ready' | 'offline'>('loading');
+  const [popupMode, setPopupMode] = useState<PopupMode>('exportToAgy');
+  const [agySourceProjectId, setAgySourceProjectId] = useState('');
+  const [agyConversations, setAgyConversations] = useState<AntigravityConversationOption[]>([]);
+  const [selectedAgyConversationId, setSelectedAgyConversationId] = useState('');
+  const [agyConversationsStatus, setAgyConversationsStatus] = useState<'loading' | 'ready' | 'offline' | 'error'>('loading');
+  const [agyConversationsError, setAgyConversationsError] = useState('');
+  const [isSyncingToGemini, setIsSyncingToGemini] = useState(false);
+  const [syncToGeminiNotice, setSyncToGeminiNotice] = useState('');
+  const [syncToGeminiError, setSyncToGeminiError] = useState('');
   const activeExportTaskIdRef = useRef<string | null>(null);
   const toastHideTimerRef = useRef<number | null>(null);
   const toastCleanupTimerRef = useRef<number | null>(null);
@@ -407,7 +419,113 @@ export default function App() {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const isExportBusy = state === 'extracting' || state === 'exporting' || state === 'exportingAll';
   const isNotebookBusy = state === 'sendingToNotebookLM';
-  const isBusy = isExportBusy || isNotebookBusy;
+  const isBusy = isExportBusy || isNotebookBusy || isSyncingToGemini;
+
+  const fetchAntigravityConversations = async (projectId: string) => {
+    setAgyConversationsStatus('loading');
+    setAgyConversationsError('');
+    try {
+      const url = new URL(`${ANTIGRAVITY_SIDECAR_ORIGIN}/conversations`);
+      url.searchParams.set('pageSize', '50');
+      if (projectId) {
+        url.searchParams.set('projectId', projectId);
+      }
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        const resp = await fetch(url.toString(), { signal: controller.signal });
+        if (!resp.ok) {
+          let detail = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json() as { error?: string };
+            if (errJson.error) detail = errJson.error;
+          } catch {
+            // ignore
+          }
+          setAgyConversations([]);
+          setAgyConversationsStatus('error');
+          setAgyConversationsError(detail);
+          return;
+        }
+        const payload = await resp.json() as { conversations?: AntigravityConversationOption[] };
+        const items = Array.isArray(payload.conversations) ? payload.conversations : [];
+        setAgyConversations(items);
+        setAgyConversationsStatus('ready');
+        setSelectedAgyConversationId((prev) => {
+          if (prev && items.some((c) => c.id === prev && c.hasTranscript)) {
+            return prev;
+          }
+          const firstValid = items.find((c) => c.hasTranscript);
+          return firstValid ? firstValid.id : '';
+        });
+      } finally {
+        window.clearTimeout(timer);
+      }
+    } catch {
+      setAgyConversations([]);
+      setAgyConversationsStatus('offline');
+    }
+  };
+
+  useEffect(() => {
+    if (popupMode !== 'importFromAgy') return;
+    void fetchAntigravityConversations(agySourceProjectId);
+  }, [popupMode, agySourceProjectId]);
+
+  const handleSyncToGemini = async () => {
+    if (!selectedAgyConversationId || isSyncingToGemini) return;
+    setIsSyncingToGemini(true);
+    setSyncToGeminiError('');
+    setSyncToGeminiNotice('');
+
+    try {
+      const exportUrl = `${ANTIGRAVITY_SIDECAR_ORIGIN}/conversations/${encodeURIComponent(selectedAgyConversationId)}/export`;
+      const resp = await fetch(exportUrl);
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errJson = await resp.json() as { error?: string };
+          if (errJson.error) detail = errJson.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(detail);
+      }
+
+      const exported = await resp.json() as {
+        id: string;
+        title: string;
+        filename: string;
+        markdown: string;
+        handoverPrompt: string;
+      };
+
+      const ready = await ensureBackgroundReady();
+      if (!ready) {
+        throw new Error(t('popup.backgroundUnavailable'));
+      }
+
+      const syncResp = await sendMessageToBackground<SyncToGeminiResponse>({
+        action: 'SYNC_TO_GEMINI',
+        conversationId: exported.id,
+        title: exported.title,
+        filename: exported.filename,
+        markdown: exported.markdown,
+        handoverPrompt: exported.handoverPrompt,
+        autoSend: true,
+      });
+
+      if (!syncResp?.success) {
+        throw new Error(syncResp?.error || t('popup.error'));
+      }
+
+      setSyncToGeminiNotice(t('popup.syncToGeminiSuccess'));
+    } catch (e) {
+      setSyncToGeminiError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIsSyncingToGemini(false);
+    }
+  };
 
   const showToast = () => {
     if (toastHideTimerRef.current !== null) {
@@ -1119,7 +1237,7 @@ export default function App() {
 
       <div className="popup-card popup-content">
         {/* 标题 */}
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center justify-between mb-2.5">
           <h1 className="text-base font-bold text-blue-700">{t('popup.title')}</h1>
           <button
             onClick={openOptions}
@@ -1132,105 +1250,190 @@ export default function App() {
           </button>
         </div>
 
-        {/* 导出控制面板 */}
-        <ExportPanel
-          format={format}
-          outputMode={outputMode}
-          theme={theme}
-          disabled={isBusy}
-          antigravityProjects={antigravityProjects}
-          defaultAntigravityProjectId={defaultAntigravityProjectId}
-          selectedAntigravityProjectId={selectedAntigravityProjectId}
-          projectsStatus={projectsStatus}
-          onFormatChange={handleFormatChange}
-          onOutputModeChange={handleOutputModeChange}
-          onThemeChange={(nextTheme) => {
-            setTheme(nextTheme);
-          }}
-          onAntigravityProjectChange={handleAntigravityProjectChange}
-          onRefreshAntigravityProjects={() => {
-            void fetchAntigravityProjects();
-          }}
-        />
-
-        <div className="mt-4">
-          <label className="popup-section-label">{t('popup.scope')}</label>
-          <div className="popup-option-grid popup-option-grid--scope">
-            <button
-              type="button"
-              onClick={() => handleExportScopeChange('current')}
-              disabled={isBusy}
-              className={`option-btn ${exportScope === 'current' ? 'active' : ''}`}
-            >
-              <span className="option-btn__label">{t('popup.scopeCurrent')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleExportScopeChange('selected')}
-              disabled={isBusy}
-              className={`option-btn ${exportScope === 'selected' ? 'active' : ''}`}
-            >
-              <span className="option-btn__label">{t('popup.scopeSelected')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleExportScopeChange('all')}
-              disabled={isBusy || isAllScopeDisabled}
-              title={allScopeDisabledTitle}
-              className={`option-btn ${exportScope === 'all' ? 'active' : ''} ${isAllScopeDisabled ? 'disabled-option' : ''}`}
-            >
-              <span className="option-btn__label">{t('popup.scopeAll')}</span>
-            </button>
-          </div>
-          <p className="scope-hint mt-1.5">{t('popup.scopeHint')}</p>
+        {/* 双向同步模式切换 */}
+        <div className="grid grid-cols-2 gap-1.5 mb-3 rounded-lg bg-slate-100 p-1">
+          <button
+            id="tab-mode-export-to-agy"
+            type="button"
+            disabled={isBusy}
+            onClick={() => setPopupMode('exportToAgy')}
+            className={`rounded-md px-2 py-1.5 text-xs font-semibold transition-colors ${
+              popupMode === 'exportToAgy'
+                ? 'bg-white text-blue-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {t('popup.modeExportToAgy')}
+          </button>
+          <button
+            id="tab-mode-import-from-agy"
+            type="button"
+            disabled={isBusy}
+            onClick={() => setPopupMode('importFromAgy')}
+            className={`rounded-md px-2 py-1.5 text-xs font-semibold transition-colors ${
+              popupMode === 'importFromAgy'
+                ? 'bg-white text-blue-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {t('popup.modeImportFromAgy')}
+          </button>
         </div>
 
-        {/* 状态栏 */}
-        <StatusBar
-          state={state}
-          error={error}
-          onOpenGemini={openGemini}
-          exportAllProgress={exportAllProgress}
-        />
+        {popupMode === 'exportToAgy' ? (
+          <>
+            {/* 导出控制面板 */}
+            <ExportPanel
+              format={format}
+              outputMode={outputMode}
+              theme={theme}
+              disabled={isBusy}
+              antigravityProjects={antigravityProjects}
+              defaultAntigravityProjectId={defaultAntigravityProjectId}
+              selectedAntigravityProjectId={selectedAntigravityProjectId}
+              projectsStatus={projectsStatus}
+              onFormatChange={handleFormatChange}
+              onOutputModeChange={handleOutputModeChange}
+              onThemeChange={(nextTheme) => {
+                setTheme(nextTheme);
+              }}
+              onAntigravityProjectChange={handleAntigravityProjectChange}
+              onRefreshAntigravityProjects={() => {
+                void fetchAntigravityProjects();
+              }}
+            />
+
+            <div className="mt-4">
+              <label className="popup-section-label">{t('popup.scope')}</label>
+              <div className="popup-option-grid popup-option-grid--scope">
+                <button
+                  type="button"
+                  onClick={() => handleExportScopeChange('current')}
+                  disabled={isBusy}
+                  className={`option-btn ${exportScope === 'current' ? 'active' : ''}`}
+                >
+                  <span className="option-btn__label">{t('popup.scopeCurrent')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportScopeChange('selected')}
+                  disabled={isBusy}
+                  className={`option-btn ${exportScope === 'selected' ? 'active' : ''}`}
+                >
+                  <span className="option-btn__label">{t('popup.scopeSelected')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportScopeChange('all')}
+                  disabled={isBusy || isAllScopeDisabled}
+                  title={allScopeDisabledTitle}
+                  className={`option-btn ${exportScope === 'all' ? 'active' : ''} ${isAllScopeDisabled ? 'disabled-option' : ''}`}
+                >
+                  <span className="option-btn__label">{t('popup.scopeAll')}</span>
+                </button>
+              </div>
+              <p className="scope-hint mt-1.5">{t('popup.scopeHint')}</p>
+            </div>
+
+            {/* 状态栏 */}
+            <StatusBar
+              state={state}
+              error={error}
+              onOpenGemini={openGemini}
+              exportAllProgress={exportAllProgress}
+            />
+          </>
+        ) : (
+          <>
+            <ImportFromAntigravityPanel
+              projects={antigravityProjects}
+              selectedProjectId={agySourceProjectId}
+              conversations={agyConversations}
+              selectedConversationId={selectedAgyConversationId}
+              status={agyConversationsStatus}
+              errorMessage={agyConversationsError}
+              disabled={isBusy}
+              onProjectFilterChange={(nextId) => {
+                setAgySourceProjectId(nextId);
+                setSyncToGeminiError('');
+                setSyncToGeminiNotice('');
+              }}
+              onSelectConversation={(convId) => {
+                setSelectedAgyConversationId(convId);
+                setSyncToGeminiError('');
+                setSyncToGeminiNotice('');
+              }}
+              onRefresh={() => {
+                void fetchAntigravityConversations(agySourceProjectId);
+              }}
+            />
+            {syncToGeminiNotice && (
+              <div className="mt-2.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                {syncToGeminiNotice}
+              </div>
+            )}
+            {syncToGeminiError && (
+              <div className="mt-2.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {syncToGeminiError}
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       <div className="popup-bottom-dock">
-        <div className="action-footer">
-          <button
-            id="btn-export-file"
-            onClick={handleFileExport}
-            type="button"
-            disabled={isBusy}
-            className="action-btn primary-btn"
-          >
-            <span className="action-btn__label">
-              {fileActionLabel
-                ? fileActionLabel
-                : state === 'exportingAll'
-                ? (exportAllProgress.total === 0
-                    ? t('popup.refreshingListBtn')
-                  : t('popup.exportingAll', {
-                    current: Math.max(exportAllProgress.currentIndex, 1),
-                    total: exportAllProgress.total,
-                    }))
-                : (state === 'extracting' || state === 'exporting'
-                    ? t('popup.exporting')
-                    : t('popup.exportAndSave'))}
-            </span>
-          </button>
-          <button
-            id="btn-send-notebook"
-            onClick={handleSendToNotebookLM}
-            type="button"
-            disabled={isBusy || isNotebookDisabled}
-            title={notebookDisabledTitle}
-            className={`action-btn magic-btn ${isNotebookDisabled ? 'disabled' : ''}`.trim()}
-          >
-            <span className="action-btn__label">
-              {isNotebookBusy ? t('popup.sendingNotebookShort') : t('popup.sendNotebook')}
-            </span>
-          </button>
-        </div>
+        {popupMode === 'exportToAgy' ? (
+          <div className="action-footer">
+            <button
+              id="btn-export-file"
+              onClick={handleFileExport}
+              type="button"
+              disabled={isBusy}
+              className="action-btn primary-btn"
+            >
+              <span className="action-btn__label">
+                {fileActionLabel
+                  ? fileActionLabel
+                  : state === 'exportingAll'
+                  ? (exportAllProgress.total === 0
+                      ? t('popup.refreshingListBtn')
+                    : t('popup.exportingAll', {
+                      current: Math.max(exportAllProgress.currentIndex, 1),
+                      total: exportAllProgress.total,
+                      }))
+                  : (state === 'extracting' || state === 'exporting'
+                      ? t('popup.exporting')
+                      : t('popup.exportAndSave'))}
+              </span>
+            </button>
+            <button
+              id="btn-send-notebook"
+              onClick={handleSendToNotebookLM}
+              type="button"
+              disabled={isBusy || isNotebookDisabled}
+              title={notebookDisabledTitle}
+              className={`action-btn magic-btn ${isNotebookDisabled ? 'disabled' : ''}`.trim()}
+            >
+              <span className="action-btn__label">
+                {isNotebookBusy ? t('popup.sendingNotebookShort') : t('popup.sendNotebook')}
+              </span>
+            </button>
+          </div>
+        ) : (
+          <div className="action-footer">
+            <button
+              id="btn-sync-to-gemini"
+              onClick={handleSyncToGemini}
+              type="button"
+              disabled={isBusy || !selectedAgyConversationId}
+              className="action-btn primary-btn w-full"
+            >
+              <span className="action-btn__label">
+                {isSyncingToGemini ? t('popup.syncingToGemini') : t('popup.syncToGeminiBtn')}
+              </span>
+            </button>
+          </div>
+        )}
         <div className="action-footer-meta">
           <OpenSourceFooter compact />
         </div>

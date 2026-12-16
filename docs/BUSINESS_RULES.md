@@ -1,9 +1,9 @@
-# Business Rules: Gemini Web -> Antigravity Auto-Sync
+# Business Rules: Gemini Web <-> Antigravity Bidirectional Sync
 
 ## Scope
-Rules governing the local sync workflow from `gemini.google.com` exported conversations into the Antigravity Desktop app (`v2.35.0+`).
+Rules governing the local bidirectional sync workflow between `gemini.google.com` and the Antigravity Desktop app (`v2.35.0+`).
 
-## Confirmed Rules
+## Confirmed Rules — Gemini Web -> Antigravity
 
 1. **Upstream Extension & License**
    - Uses `iplaysoft/gemini_chat_exporter` under the MIT License (`extension/LICENSE` preserved).
@@ -37,3 +37,21 @@ Rules governing the local sync workflow from `gemini.google.com` exported conver
    - Identical re-exports (same SHA-256) are skipped to prevent duplicate Antigravity conversations across restarts or accidental re-downloads.
    - Updated re-exports (different SHA-256) create a new Antigravity conversation.
    - Every processed Markdown file is backed up into `imports/` before creating the conversation.
+
+## Confirmed Rules — Antigravity -> Gemini Web
+
+6. **Bidirectional Integration**
+   - Integrated directly into the existing `gemini-antigravity-sync` Sidecar (`127.0.0.1:18765`) and Chrome extension popup via a mode switcher (`Gemini → Antigravity` / `Antigravity → Gemini`).
+
+7. **Antigravity Conversation Discovery & Clean Export**
+   - Sidecar exposes loopback-only read-only endpoints:
+     - `GET /conversations?projectId=<optional>&pageSize=<optional>`: lists non-archived, top-level Antigravity conversations via `product.v1.ConversationService/ListConversations`, enriched with `projectName` and `hasTranscript`.
+     - `GET /conversations/<id>/export`: validates `<id>` against strict identifier rules (preventing path traversal), reads `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`), and renders clean Markdown.
+   - **Clean Conversation Mode (Default)**:
+     - Includes only explicit user inputs (`source == "USER_EXPLICIT"`, `type == "USER_INPUT"`) and user-facing assistant replies (`source == "MODEL"`, `type == "PLANNER_RESPONSE"` with non-empty `content`).
+     - Strips internal `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, and `<CONTEXT_SUMMARY>` wrapper tags, omits internal `thinking` and raw `tool_calls` logs, and skips empty/pure-slash-command turns (e.g. `/compact`).
+   - Returns `{ id, title, projectId, projectName, filename, turnCount, markdown, handoverPrompt }`.
+
+8. **Auto-Injection into Gemini Web (`gemini.google.com/app`)**
+   - Triggered from the Chrome extension popup and orchestrated by the MV3 Background Service Worker (so popup dismissal does not interrupt tab load or injection).
+   - Opens a new `https://gemini.google.com/app` tab, waits for the composer to be ready, attaches the exported `.md` file via `DataTransfer` (file input / drop / paste) with a safe inline-text fallback if the upload UI does not register the file, fills the handover prompt without using `innerHTML` (CSP / Trusted Types safe), and automatically clicks the Send button once enabled.

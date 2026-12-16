@@ -107,21 +107,21 @@ function hasAttachmentInDom(filename: string): boolean {
 
   for (const root of inputRoots) {
     const previewNode = root.querySelector(
-      'uploader-file-preview, file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment"], .file-preview, .attachment-chip',
+      'uploader-file-preview, file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment"], .file-preview, .attachment-chip, mat-progress-spinner',
     );
     if (previewNode) {
       return true;
     }
 
     const removeBtn = root.querySelector(
-      'button[aria-label*="Remove file"], button[aria-label*="Remove attachment"], button[aria-label*="移除文件"], button[aria-label*="删除文件"], button[aria-label*="取消上传"]',
+      'button[aria-label*="Remove file"], button[aria-label*="Remove attachment"], button[aria-label*="移除文件"], button[aria-label*="删除文件"], button[aria-label*="取消上传"], button[aria-label*=".md"]',
     );
     if (removeBtn) {
       return true;
     }
 
     if (shortStem) {
-      const chips = Array.from(root.querySelectorAll<HTMLElement>('[title], [aria-label], span, div'));
+      const chips = Array.from(root.querySelectorAll<HTMLElement>('button, [title], [aria-label], span, div'));
       for (const node of chips) {
         if (node.closest('rich-textarea, .ql-editor')) continue;
         const label = `${node.getAttribute('title') || ''} ${node.getAttribute('aria-label') || ''} ${node.textContent || ''}`.toLowerCase();
@@ -176,42 +176,34 @@ async function tryAttachViaPaste(composer: HTMLElement, file: File): Promise<boo
       clipboardData: dt,
     });
     composer.dispatchEvent(pasteEvent);
-    return await waitForAttachment(file.name, 1_500);
+    return await waitForAttachment(file.name, 3_000);
   } catch {
     return false;
   }
 }
 
 async function tryAttachViaDrop(composer: HTMLElement, file: File): Promise<boolean> {
-  const targets: HTMLElement[] = [composer];
-  for (const selector of DROPZONE_SELECTORS) {
-    const el = document.querySelector<HTMLElement>(selector);
-    if (el && !targets.includes(el)) {
-      targets.push(el);
-    }
-  }
+  // Dispatch once on the composer (or dropzone fallback) since DragEvent bubbles to ancestors.
+  const target =
+    composer ||
+    DROPZONE_SELECTORS.map((s) => document.querySelector<HTMLElement>(s)).find((el) => el !== null);
+  if (!target) return false;
 
-  for (const target of targets) {
-    try {
-      const dt = new DataTransfer();
-      dt.items.add(file);
-      for (const eventType of ['dragenter', 'dragover', 'drop'] as const) {
-        const dragEvent = new DragEvent(eventType, {
-          bubbles: true,
-          cancelable: true,
-          dataTransfer: dt,
-        });
-        target.dispatchEvent(dragEvent);
-      }
-      if (await waitForAttachment(file.name, 1_500)) {
-        return true;
-      }
-    } catch {
-      // Try next drop target.
+  try {
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    for (const eventType of ['dragenter', 'dragover', 'drop'] as const) {
+      const dragEvent = new DragEvent(eventType, {
+        bubbles: true,
+        cancelable: true,
+        dataTransfer: dt,
+      });
+      target.dispatchEvent(dragEvent);
     }
+    return await waitForAttachment(file.name, ATTACHMENT_WAIT_MS);
+  } catch {
+    return false;
   }
-
-  return await waitForAttachment(file.name, ATTACHMENT_WAIT_MS / 2);
 }
 
 async function attachMarkdownFile(composer: HTMLElement, file: File): Promise<boolean> {

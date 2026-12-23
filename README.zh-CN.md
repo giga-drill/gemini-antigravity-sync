@@ -1,8 +1,8 @@
-# gemini-antigravity-sync
+# ChatFerry (`gemini-antigravity-sync`)
 
 [English](README.md) | **简体中文**
 
-在 **Google Gemini 网页端**（`gemini.google.com`）与本地 **Antigravity**（`v2.35.0+`）之间实现**双向会话同步**，由 Chrome MV3 扩展 + 本地 Antigravity Sidecar 组成。
+**ChatFerry** 在 **Google Gemini 网页端**（`gemini.google.com`）与本地 **Antigravity**（`v2.35.0+`）之间实现**双向会话同步**，由 Chrome MV3 扩展 + 本地 Antigravity Sidecar 组成。
 
 ## 核心功能
 
@@ -99,6 +99,13 @@ Sidecar 运行日志位于 `~/.gemini/antigravity/sidecar_data/gemini-chat-sync/
   node service/e2e_chrome_extension.mjs
   ```
 
+## 隐私政策与 Chrome 商店打包
+
+- **隐私政策**：见 [PRIVACY.md](PRIVACY.md)（100% 本地优先，零埋点，不上传任何第三方服务器）。
+- **打包 Chrome 商店上传包**：运行 `python3 scripts/package_chrome_store.py`，提交文案与权限说明见 [docs/CHROME_WEB_STORE.md](docs/CHROME_WEB_STORE.md)。
+
 ## 开源协议
 
 MIT — 详见 [LICENSE](LICENSE) 与 [extension/LICENSE](extension/LICENSE)。
+
+*本项目为非官方开源社区工具，与 Google LLC 无隶属、背书或赞助关系。*

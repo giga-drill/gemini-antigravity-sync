@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Gemini Chat Exporter",
+    "message": "ChatFerry — Sync for Gemini & Antigravity",
     "description": "Extension display name"
   },
   "extDescription": {
-    "message": "Export Gemini AI conversations to Markdown or PDF. Save locally or to Google Drive.",
+    "message": "Bidirectionally sync and export conversations between Gemini web and local Antigravity in Markdown, PDF, HTML, or TXT.",
     "description": "Extension description"
   }
 }

@@ -52,7 +52,7 @@ type ExtensionGlobal = typeof globalThis & {
   };
 };
 
-const STORE_REVIEW_URL = 'https://addons.mozilla.org/firefox/addon/gemini_chat_exporter@iplaysoft.com/reviews/';
+const STORE_REVIEW_URL = 'https://github.com/giga-drill/gemini-antigravity-sync';
 const extensionGlobal = globalThis as ExtensionGlobal;
 const browserAPI = typeof extensionGlobal.browser !== 'undefined' ? extensionGlobal.browser : extensionGlobal.chrome;
 const POPUP_LOG_PREFIX = '[GCE][popup]';

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded app badge -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="6" y="6" width="116" height="58" rx="28" fill="url(#shine)"/>
+  <!-- Chat bubble container -->
+  <path d="M26 42 C26 31 35 24 46 24 H82 C93 24 102 31 102 42 V72 C102 83 93 90 82 90 H52 L34 104 C31 106 27 104 27 100 V90 C26.3 87.5 26 84.8 26 82 Z" fill="#FFFFFF" fill-opacity="0.96"/>
+  <!-- Bidirectional ferry arrows inside bubble -->
+  <!-- Top arrow: left to right -->
+  <path d="M41 49 H81 M72 40 L83 49 L72 58" fill="none" stroke="#1D4ED8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Bottom arrow: right to left -->
+  <path d="M87 69 H47 M56 60 L45 69 L56 78" fill="none" stroke="#0284C7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

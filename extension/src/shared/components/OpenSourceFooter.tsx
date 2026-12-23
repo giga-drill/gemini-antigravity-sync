@@ -4,7 +4,7 @@ interface OpenSourceFooterProps {
   compact?: boolean;
 }
 
-const ISSUE_URL = 'https://github.com/iplaysoft/gemini_chat_exporter/issues';
+const ISSUE_URL = 'https://github.com/giga-drill/gemini-antigravity-sync/issues';
 
 export default function OpenSourceFooter({ compact = false }: OpenSourceFooterProps) {
   const { t } = useTranslation();

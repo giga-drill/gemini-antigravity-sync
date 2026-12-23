@@ -1,9 +1,9 @@
 {
   "app": {
-    "name": "Gemini Chat Exporter"
+    "name": "ChatFerry"
   },
   "popup": {
-    "title": "Gemini Chat Exporter",
+    "title": "ChatFerry",
     "format": "Format",
     "outputMode": "📦 Output Mode",
     "theme": "Theme",

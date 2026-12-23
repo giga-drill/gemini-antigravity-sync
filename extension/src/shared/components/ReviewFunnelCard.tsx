@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next';
 
-const ISSUE_URL = 'https://github.com/iplaysoft/gemini_chat_exporter/issues';
-const STORE_REVIEW_URL = 'https://addons.mozilla.org/firefox/addon/gemini_chat_exporter@iplaysoft.com/reviews/';
+const ISSUE_URL = 'https://github.com/giga-drill/gemini-antigravity-sync/issues';
+const STORE_REVIEW_URL = 'https://github.com/giga-drill/gemini-antigravity-sync';
 
 export default function ReviewFunnelCard() {
   const { t } = useTranslation();

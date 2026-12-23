@@ -1,8 +1,8 @@
-# gemini-antigravity-sync
+# ChatFerry (`gemini-antigravity-sync`)
 
 **English** | [简体中文](README.zh-CN.md)
 
-Bidirectionally sync conversations between **Google Gemini Web** (`gemini.google.com`) and local **Antigravity** (`v2.35.0+`) via a Chrome MV3 extension and a local Antigravity Sidecar.
+**ChatFerry** bidirectionally syncs conversations between **Google Gemini Web** (`gemini.google.com`) and local **Antigravity** (`v2.35.0+`) via a Chrome MV3 extension and a local Antigravity Sidecar.
 
 ## Features
 
@@ -99,6 +99,13 @@ Logs are stored by Antigravity at `~/.gemini/antigravity/sidecar_data/gemini-cha
   node service/e2e_chrome_extension.mjs
   ```
 
+## Privacy & Chrome Web Store
+
+- **Privacy Policy**: See [PRIVACY.md](PRIVACY.md) (100% local-first, zero telemetry, no third-party servers).
+- **Package for Chrome Web Store**: Run `python3 scripts/package_chrome_store.py` and follow [docs/CHROME_WEB_STORE.md](docs/CHROME_WEB_STORE.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE) and [extension/LICENSE](extension/LICENSE).
+
+*Unofficial open-source community tool. Not affiliated with, endorsed by, or sponsored by Google LLC.*

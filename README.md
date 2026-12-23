@@ -1,6 +1,14 @@
 # gemini-antigravity-sync
 
-Bidirectionally sync conversations between Google Gemini web (`gemini.google.com`) and local **Antigravity** (`v2.35.0+`).
+**English** | [简体中文](README.zh-CN.md)
+
+Bidirectionally sync conversations between **Google Gemini Web** (`gemini.google.com`) and local **Antigravity** (`v2.35.0+`) via a Chrome MV3 extension and a local Antigravity Sidecar.
+
+## Features
+
+- **Gemini Web → Antigravity**: Export any `gemini.google.com` conversation to Markdown (with a dynamic **Antigravity project selector** in the popup) and automatically create a matching titled, resumable conversation in local Antigravity.
+- **Antigravity → Gemini Web**: Switch to the **AGY → Gemini** tab in the extension popup, filter/search your local Antigravity conversations, and sync any selected conversation back to `gemini.google.com/app` — automatically opening a new chat, attaching the clean conversation Markdown (user prompts + assistant replies, stripping tool logs and internal thinking), filling a handover prompt, and sending it so you can continue right away.
+- **Local-only & Zero Extra Python Dependencies**: The Sidecar (`service/watcher.py`) runs on Python 3 standard library only and binds strictly to `127.0.0.1`.
 
 ## How It Works
 
@@ -18,8 +26,8 @@ Antigravity → Gemini Web:
                                          Auto-opens gemini.google.com/app, attaches .md & sends
 ```
 
-1. **Chrome MV3 Extension (`extension/`)**: Built on top of [`iplaysoft/gemini_chat_exporter`](https://github.com/iplaysoft/gemini_chat_exporter) (MIT License) with Chrome MV3 compatibility fixes, a dynamic **Antigravity target project selector** for `Gemini → AGY`, and an **AGY → Gemini** mode tab that lets you pick any local Antigravity conversation and auto-send its clean Markdown transcript into a new `gemini.google.com/app` chat.
-2. **Antigravity Sidecar (`service/watcher.py`)**: Uses Python 3 standard library only. Watches `~/Downloads/gemini-chats/` (and 1-level project subfolders), exposes loopback-only `GET http://127.0.0.1:18765/projects`, `/conversations`, and `/conversations/<id>/export`, deduplicates imports by SHA-256, backs up each transcript to `imports/`, and creates titled conversations in the selected Antigravity project via `ConversationService`.
+1. **Chrome MV3 Extension (`extension/`)**: Built on top of [`iplaysoft/gemini_chat_exporter`](https://github.com/iplaysoft/gemini_chat_exporter) (MIT License) with Chrome MV3 compatibility fixes, a dynamic **Antigravity target project selector** for `Gemini → AGY`, and an **AGY → Gemini** tab to pick and inject local Antigravity conversations into `gemini.google.com/app`.
+2. **Antigravity Sidecar (`service/watcher.py`)**: Watches `~/Downloads/gemini-chats/` (and 1-level project subfolders), exposes loopback-only `GET http://127.0.0.1:18765/projects`, `/conversations`, and `/conversations/<id>/export`, deduplicates imports by SHA-256, backs up each transcript to `imports/`, and creates titled conversations in the selected Antigravity project via `ConversationService`.
 
 ## Prerequisites
 
@@ -36,10 +44,10 @@ Antigravity → Gemini Web:
    cd gemini-antigravity-sync
    ```
 
-2. Run the one-command installer (optionally bind to an Antigravity project by name or UUID):
+2. Run the one-command installer (optionally bind a default Antigravity project by name or UUID):
    ```bash
    python3 scripts/install.py
-   # Or target a specific Antigravity project:
+   # Or target a specific default Antigravity project:
    python3 scripts/install.py --project-name my-project
    # Or pass --project-id <uuid> / --model pro
    ```
@@ -50,7 +58,9 @@ Antigravity → Gemini Web:
    - Enable **Developer mode**
    - Click **Load unpacked** and select `<repo>/extension/dist/chrome`
 
-4. Restart Antigravity if the Sidecar does not start automatically, then open any chat on `https://gemini.google.com/` and export as **Markdown** (`Download`). Within 1–2 seconds a matching titled conversation appears in Antigravity ready for follow-up messages.
+4. Restart Antigravity if the Sidecar does not start automatically, then use either direction from the extension popup:
+   - **Gemini → AGY**: Open any chat on `https://gemini.google.com/`, choose the target Antigravity project (optional), and click **Export and Save** (`Markdown` + `Download`). Within 1–2 seconds a matching titled conversation appears in Antigravity ready to continue.
+   - **AGY → Gemini**: Click the extension icon, switch to **AGY → Gemini**, filter by project or search by title, select a local Antigravity conversation, and click **Sync to Gemini**. The extension opens `https://gemini.google.com/app`, attaches the clean Markdown transcript, fills the handover prompt, and sends it automatically.
 
 ## Configuration
 
@@ -59,7 +69,7 @@ Edit `~/.gemini/config/sidecars/gemini-chat-sync/sidecar.json` (or re-run `scrip
 | Env Var | Default | Description |
 | --- | --- | --- |
 | `GEMINI_SYNC_WATCH_DIR` | `~/Downloads/gemini-chats` | Folder watched for exported `.md` files |
-| `GEMINI_SYNC_PROJECT_ID` | `""` | Optional target Antigravity project UUID |
+| `GEMINI_SYNC_PROJECT_ID` | `""` | Optional default target Antigravity project UUID |
 | `GEMINI_SYNC_MODEL` | `flash` | Model tier (`flash_lite`, `flash`, `pro`) or model ID |
 | `GEMINI_SYNC_HTTP_PORT` | `18765` | Localhost-only port serving `/projects`, `/conversations`, and `/conversations/<id>/export` (`0` to disable) |
 | `GEMINI_SYNC_BRAIN_DIR` | `~/.gemini/antigravity/brain` | Antigravity brain directory used to read conversation transcripts |
@@ -84,7 +94,7 @@ Logs are stored by Antigravity at `~/.gemini/antigravity/sidecar_data/gemini-cha
   ```bash
   python3 service/watcher.py --file /path/to/chat.md --dry-run
   ```
-- **Automated Chromium MV3 + Live Sidecar E2E test** (requires `playwright-core`, `ANTIGRAVITY_LS_ADDRESS`, and `ANTIGRAVITY_CSRF_TOKEN`):
+- **Automated Chromium MV3 + Live Sidecar bidirectional E2E test** (requires `playwright-core`, `ANTIGRAVITY_LS_ADDRESS`, and `ANTIGRAVITY_CSRF_TOKEN`):
   ```bash
   node service/e2e_chrome_extension.mjs
   ```
